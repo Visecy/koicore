@@ -207,7 +207,12 @@ impl<T: TextInputSource> Parser<T> {
                 let annotation_content = if self.config.preserve_indent {
                     unescaped.trim_end().to_string()
                 } else {
-                    unescaped.trim()[hash_count..].trim().to_string()
+                    unescaped
+                        .trim()
+                        .get(hash_count..)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string()
                 };
                 let full_span = Span::new(
                     base_offset + leading_ws,

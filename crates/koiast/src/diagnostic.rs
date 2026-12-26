@@ -112,7 +112,9 @@ impl fmt::Display for Diagnostic {
 
         if let Some(ref snippet) = self.snippet {
             let line_index = LineIndex::new(snippet);
-            let max_line_no = self.snippet_start_line + line_index.line_count().saturating_sub(1);
+            let max_line_no = self
+                .snippet_start_line
+                .saturating_add(line_index.line_count().saturating_sub(1));
             let gutter_width = max_line_no.to_string().len().max(2);
 
             let effective_labels: Vec<DiagnosticLabel> = if !self.labels.is_empty() {
@@ -128,14 +130,20 @@ impl fmt::Display for Diagnostic {
                 let mut rendered_lines: Vec<usize> = Vec::new();
                 for label in &effective_labels {
                     let rel_start = label.span.start.saturating_sub(self.snippet_base_offset);
-                    let rel_end = label.span.end.saturating_sub(self.snippet_base_offset);
+                    let rel_end = label
+                        .span
+                        .end
+                        .saturating_sub(self.snippet_base_offset)
+                        .max(rel_start);
                     let start_lc = line_index.line_col(snippet, rel_start);
                     let end_lc = if rel_end > rel_start {
                         line_index.line_col(snippet, rel_end.saturating_sub(1))
                     } else {
                         start_lc
                     };
-                    for line_idx in (start_lc.line - 1)..=(end_lc.line - 1) {
+                    let first_idx = start_lc.line.saturating_sub(1);
+                    let last_idx = end_lc.line.saturating_sub(1).max(first_idx);
+                    for line_idx in first_idx..=last_idx {
                         if !rendered_lines.contains(&line_idx) {
                             rendered_lines.push(line_idx);
                         }
@@ -149,7 +157,7 @@ impl fmt::Display for Diagnostic {
                     let Some(line_str) = line_index.line_text(snippet, line_idx) else {
                         continue;
                     };
-                    let phys_line = self.snippet_start_line + line_idx;
+                    let phys_line = self.snippet_start_line.saturating_add(line_idx);
                     write!(
                         f,
                         "\n{:>width$} │ {}",
@@ -161,19 +169,24 @@ impl fmt::Display for Diagnostic {
                     let line_char_len = line_str.chars().count();
                     for label in &effective_labels {
                         let rel_start = label.span.start.saturating_sub(self.snippet_base_offset);
-                        let rel_end = label.span.end.saturating_sub(self.snippet_base_offset);
+                        let rel_end = label
+                            .span
+                            .end
+                            .saturating_sub(self.snippet_base_offset)
+                            .max(rel_start);
                         let start_lc = line_index.line_col(snippet, rel_start);
                         let end_lc = line_index.line_col(snippet, rel_end);
 
-                        let start_line_idx = start_lc.line - 1;
+                        let start_line_idx = start_lc.line.saturating_sub(1);
                         let end_line_idx = if rel_end > rel_start
                             && end_lc.column == 1
                             && end_lc.line > start_lc.line
                         {
-                            end_lc.line - 2
+                            end_lc.line.saturating_sub(2)
                         } else {
-                            end_lc.line - 1
-                        };
+                            end_lc.line.saturating_sub(1)
+                        }
+                        .max(start_line_idx);
 
                         if line_idx < start_line_idx || line_idx > end_line_idx {
                             continue;
@@ -260,5 +273,24 @@ mod tests {
         // 10 spaces before ^^^ aligning under `bad`
         assert!(rendered.contains("│           ^^^ got String"));
         assert!(rendered.contains("= note: stack: main.koi:1:1 -> scene.koi:3:1"));
+    }
+
+    #[test]
+    fn test_diagnostic_display_defensive_edge_cases() {
+        // Inverted span across multiple lines and extreme start line must not panic.
+        let diag = Diagnostic::new("Error", "inverted")
+            .with_snippet("line1\nline2", 0, usize::MAX)
+            .with_label(DiagnosticLabel::primary(
+                Span::new(8, 2),
+                Some("point".into()),
+            ));
+        let rendered = diag.to_string();
+        assert!(rendered.contains("^ point"));
+
+        // Empty snippet with out-of-bounds span must not panic.
+        let empty = Diagnostic::new("Error", "empty")
+            .with_snippet("", 0, 1)
+            .with_label(DiagnosticLabel::primary(Span::new(100, 200), None));
+        assert!(empty.to_string().contains("^"));
     }
 }

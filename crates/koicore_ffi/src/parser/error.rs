@@ -28,7 +28,7 @@ pub extern "C" fn KoiParserError_Del(_this: *mut KoiParserError) {
         return;
     }
     unsafe {
-        drop(Box::from_raw(_this));
+        drop(Box::from_raw(_this as *mut koicore::parser::ParseError));
     }
 }
 

@@ -240,8 +240,16 @@ impl LineIndex {
             Ok(idx) => idx,
             Err(idx) => idx.saturating_sub(1),
         };
-        let line_start = self.line_starts[line_idx];
-        let col = text[line_start..clamped].chars().count() + 1;
+        let line_start = self.line_starts.get(line_idx).copied().unwrap_or(0);
+        let col = match text.get(line_start..clamped) {
+            Some(prefix) => prefix.chars().count() + 1,
+            None => {
+                let safe_start = clamp_to_char_boundary(text, line_start.min(clamped));
+                text.get(safe_start..clamped)
+                    .map(|s| s.chars().count() + 1)
+                    .unwrap_or(1)
+            }
+        };
         LineCol::new(line_idx + 1, col)
     }
 
@@ -259,8 +267,9 @@ impl LineIndex {
         let rel_end = span.end.saturating_sub(base_offset);
         let mut start = self.line_col(snippet, rel_start);
         let mut end = self.line_col(snippet, rel_end);
-        start.line += base_line.saturating_sub(1);
-        end.line += base_line.saturating_sub(1);
+        let line_delta = base_line.saturating_sub(1);
+        start.line = start.line.saturating_add(line_delta);
+        end.line = end.line.saturating_add(line_delta);
         SourceLocation::new(filename, span, start, end)
     }
 }
@@ -312,5 +321,18 @@ mod tests {
         assert_eq!(loc.start, LineCol::new(6, 3));
         assert_eq!(loc.end, LineCol::new(6, 8));
         assert_eq!(loc.to_string(), "scene.koi:6:3");
+    }
+
+    #[test]
+    fn test_line_index_defensive_boundaries() {
+        // Mismatched text where a cached line_start lands inside a multibyte UTF-8 char
+        let idx = LineIndex::new("a\nbcd");
+        let mismatched = "你好";
+        let lc = idx.line_col(mismatched, 4);
+        assert!(lc.line >= 1 && lc.column >= 1);
+
+        // Extreme base_line does not overflow
+        let loc = idx.location("max.koi", "a\nbcd", usize::MAX, 0, Span::new(2, 5));
+        assert_eq!(loc.start.line, usize::MAX);
     }
 }

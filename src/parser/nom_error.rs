@@ -184,7 +184,7 @@ fn extract_found_token(remaining: &str) -> (Option<String>, usize) {
             break;
         }
     }
-    let tok = &trimmed[..end.max(1)];
+    let tok = trimmed.get(..end).unwrap_or(trimmed);
     (Some(tok.to_string()), tok.len())
 }
 
