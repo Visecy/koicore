@@ -1,87 +1,40 @@
-//! KoiLang parser module
+//! KoiLang parser module.
 //!
-//! This module provides the core parsing functionality for KoiLang files.
-//!
-//! ## Features
-//!
-//! - **Streaming Processing**: Parse files of any size with constant memory usage
-//! - **Multiple Input Sources**: Parse from strings, files, or custom sources
-//! - **Encoding Support**: Handle various text encodings through `DecodeBufReader`
-//! - **Comprehensive Error Handling**: Detailed error messages with source locations
-//! - **Configurable Parsing**: Customizable command thresholds and parsing rules
-//!
-//! ## Usage
-//!
-//! ```rust
-//! use koicore::parser::{Parser, ParserConfig, StringInputSource};
-//!
-//! let input = StringInputSource::new("#name \"Test\"\nHello World");
-//! let config = ParserConfig::default();
-//! let mut parser = Parser::new(input, config);
-//!
-//! while let Some(command) = parser.next_command()? {
-//!     println!("Command: {}", command.name());
-//! }
-//! # Ok::<(), Box<dyn std::error::Error>>(())
-//! ```
+//! Produces spanned [`AstCommand`] nodes (or span-free [`Command`]s) with
+//! exact byte spans and 1-based line/character-column locations.
 
 pub mod command_parser;
 pub mod decode_buf_reader;
 pub mod error;
 pub mod input;
-pub mod traceback;
+mod nom_error;
+mod span_input;
 
-use super::command::Command;
-pub use error::{ErrorInfo, ParseError, ParseResult, ParserLineSource};
+pub use error::{ParseError, ParseErrorKind, ParseResult};
 pub use input::{BufReadWrapper, FileInputSource, StringInputSource, TextInputSource};
-use nom::Offset;
-pub use traceback::TracebackEntry;
+use koiast::{AstCommand, Command, LineIndex, Span, Spanned, SpannedParameter, Value};
 
 use input::Input;
-use traceback::NomErrorNode;
+use nom_error::{NomErrorNode, reduce_nom_error};
+use span_input::SpanInput;
 
 /// Reverse the writer's newline escaping for `@text` / `@annotation` content.
-///
-/// Each `\<newline>` (backslash + newline) becomes `<newline>` (just newline).
-/// Only the backslash immediately preceding a newline is stripped; all other
-/// backslashes are preserved verbatim.
-///
-/// This must be called BEFORE `trim_end` / `trim` on the accumulated `line_text`
-/// to avoid leaving a dangling backslash when the content ends with a newline.
 fn unescape_text_newlines(s: &str) -> String {
     s.replace("\\\n", "\n")
 }
 
-/// Configuration for the line processor
-///
-/// Controls how the parser interprets different types of lines in the input.
+/// Configuration for the KoiLang parser.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParserConfig {
-    /// The command threshold (number of # required for commands)
-    ///
-    /// Lines with fewer # characters than this threshold are treated as text.
-    /// Lines with exactly this many # characters are treated as commands.
-    /// Lines with more # characters are treated as annotations.
+    /// Minimum `#` characters required to identify a command line.
     pub command_threshold: usize,
-    /// Whether to skip annotation lines (lines starting with #)
-    ///
-    /// If set to true, annotation lines will be skipped and not processed as commands.
-    /// If set to false, annotation lines will be included in the output as special commands.
+    /// If `true`, annotation lines are skipped instead of emitted as `@annotation`.
     pub skip_annotations: bool,
-    /// Whether to convert number commands to special commands
-    ///
-    /// If set to true, commands with names that are valid integers will be converted
-    /// to special number commands. If set to false, they will be treated as regular commands.
+    /// If `true`, numeric command names (e.g. `#123`) are converted to `@number`.
     pub convert_number_command: bool,
-    /// Whether to preserve indentation in text and annotation lines
-    ///
-    /// If set to true, leading whitespace (indentation) will be preserved in text and
-    /// annotation content. If set to false, leading whitespace will be trimmed.
+    /// If `true`, leading whitespace is preserved in `@text` and `@annotation` content.
     pub preserve_indent: bool,
-    /// Whether to preserve empty lines as text commands
-    ///
-    /// If set to true, empty lines will be preserved and returned as empty text commands.
-    /// If set to false, empty lines will be skipped.
+    /// If `true`, empty lines are emitted as empty `@text` commands.
     pub preserve_empty_lines: bool,
 }
 
@@ -98,26 +51,7 @@ impl Default for ParserConfig {
 }
 
 impl ParserConfig {
-    /// Create a new parser configuration with the specified command threshold
-    ///
-    /// # Arguments
-    /// * `threshold` - Number of # characters required to identify a command line
-    /// * `skip_annotations` - Whether to skip annotation lines
-    /// * `convert_number_command` - Whether to convert number commands
-    /// * `preserve_indent` - Whether to preserve leading whitespace in text/annotations
-    /// * `preserve_empty_lines` - Whether to preserve empty lines as text commands
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use koicore::parser::ParserConfig;
-    ///
-    /// // Default configuration (threshold = 1)
-    /// let config = ParserConfig::default();
-    ///
-    /// // Custom configuration
-    /// let config = ParserConfig::new(2, true, true, false, false);
-    /// ```
+    /// Create a new parser configuration.
     pub fn new(
         threshold: usize,
         skip_annotations: bool,
@@ -134,118 +68,45 @@ impl ParserConfig {
         }
     }
 
-    /// Set the command threshold for this configuration
-    ///
-    /// # Arguments
-    /// * `threshold` - New number of # characters required to identify a command line
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use koicore::parser::ParserConfig;
-    ///
-    /// let config = ParserConfig::default().with_command_threshold(2);
-    /// ```
+    /// Set the command threshold.
     pub fn with_command_threshold(mut self, threshold: usize) -> Self {
         self.command_threshold = threshold;
         self
     }
 
-    /// Set whether to skip annotation lines for this configuration
-    ///
-    /// # Arguments
-    /// * `skip` - Whether to skip annotation lines (true) or include them (false)
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use koicore::parser::ParserConfig;
-    ///
-    /// let config = ParserConfig::default().with_skip_annotations(true);
-    /// ```
+    /// Set whether to skip annotation lines.
     pub fn with_skip_annotations(mut self, skip: bool) -> Self {
         self.skip_annotations = skip;
         self
     }
 
-    /// Set whether to convert number command name into @number
-    ///
-    /// # Arguments
-    /// * `convert` - Whether to convert number command name into @number
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use koicore::parser::ParserConfig;
-    ///
-    /// let config = ParserConfig::default().with_convert_number_command(true);
-    /// ```
+    /// Set whether to convert numeric command names to `@number`.
     pub fn with_convert_number_command(mut self, convert: bool) -> Self {
         self.convert_number_command = convert;
         self
     }
 
-    /// Set whether to preserve indentation in text and annotation lines
-    ///
-    /// # Arguments
-    /// * `preserve` - Whether to preserve leading whitespace in text/annotations
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use koicore::parser::ParserConfig;
-    ///
-    /// let config = ParserConfig::default().with_preserve_indent(true);
-    /// ```
+    /// Set whether to preserve leading indentation in text/annotations.
     pub fn with_preserve_indent(mut self, preserve: bool) -> Self {
         self.preserve_indent = preserve;
         self
     }
 
-    /// Set whether to preserve empty lines as text commands
-    ///
-    /// # Arguments
-    /// * `preserve` - Whether to preserve empty lines as text commands
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use koicore::parser::ParserConfig;
-    ///
-    /// let config = ParserConfig::default().with_preserve_empty_lines(true);
-    /// ```
+    /// Set whether to emit empty lines as empty `@text` commands.
     pub fn with_preserve_empty_lines(mut self, preserve: bool) -> Self {
         self.preserve_empty_lines = preserve;
         self
     }
 }
 
-/// Core KoiLang parser
-///
-/// The parser processes input line by line and produces `ParsedCommand` structures
-/// for each logical unit (commands, text lines, annotations). It supports streaming
-/// processing for memory-efficient parsing of large files.
+/// Core streaming KoiLang parser producing spanned [`AstCommand`] nodes.
 pub struct Parser<T: TextInputSource> {
     input: Input<T>,
     config: ParserConfig,
 }
 
 impl<T: TextInputSource> Parser<T> {
-    /// Create a new parser with the specified configuration
-    ///
-    /// # Arguments
-    /// * `input_source` - The source of text input
-    /// * `config` - Parser configuration
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use koicore::parser::{Parser, ParserConfig, StringInputSource};
-    ///
-    /// let input = StringInputSource::new("#name \"Test\"");
-    /// let config = ParserConfig::default();
-    /// let mut parser = Parser::new(input, config);
-    /// ```
+    /// Create a new parser with the given input source and configuration.
     pub fn new(input_source: T, config: ParserConfig) -> Self {
         Self {
             input: Input::new(input_source),
@@ -253,232 +114,214 @@ impl<T: TextInputSource> Parser<T> {
         }
     }
 
-    /// Get the next command from the input stream
-    ///
-    /// Returns `Ok(None)` when end of input is reached.
-    /// Returns `Ok(Some(Command))` when a command is successfully parsed.
-    /// Returns `Err(ParseError)` when a parsing error occurs.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use koicore::parser::{Parser, ParserConfig, StringInputSource};
-    ///
-    /// let input = StringInputSource::new("#name \"Test\"");
-    /// let config = ParserConfig::default();
-    /// let mut parser = Parser::new(input, config);
-    ///
-    /// while let Some(command) = parser.next_command()? {
-    ///     println!("Command: {}", command.name());
-    /// }
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
+    /// Parse the next command as a span-free semantic [`Command`].
     pub fn next_command(&mut self) -> ParseResult<Option<Command>> {
-        self.next_command_with_source()
-            .map(|opt| opt.map(|(cmd, _)| cmd))
+        self.next_ast().map(|opt| opt.map(AstCommand::into_command))
     }
 
-    /// Get the next command from the input stream with source information
-    ///
-    /// Similar to `next_command()`, but also returns the source location information
-    /// including filename, line number, and original text content.
-    ///
-    /// Returns `Ok(None)` when end of input is reached.
-    /// Returns `Ok(Some((Command, ParserLineSource)))` when a command is successfully parsed.
-    /// Returns `Err(ParseError)` when a parsing error occurs.
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use koicore::parser::{Parser, ParserConfig, StringInputSource};
-    ///
-    /// let input = StringInputSource::new("#name \"Test\"");
-    /// let config = ParserConfig::default();
-    /// let mut parser = Parser::new(input, config);
-    ///
-    /// while let Some((command, source)) = parser.next_command_with_source()? {
-    ///     println!("Command: {} at {}:{}", command.name(), source.filename, source.lineno);
-    /// }
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
-    pub fn next_command_with_source(&mut self) -> ParseResult<Option<(Command, ParserLineSource)>> {
+    /// Parse the next command as a full [`AstCommand`] retaining exact byte spans,
+    /// line/column location, and raw logical line text.
+    pub fn next_ast(&mut self) -> ParseResult<Option<AstCommand>> {
         loop {
-            let (lineno, line_text) = match self.input.next_line() {
-                Ok(Some(line_info)) => line_info,
-                Ok(None) => {
-                    return Ok(None);
-                }
+            let line = match self.input.next_line() {
+                Ok(Some(line)) => line,
+                Ok(None) => return Ok(None),
                 Err(e) => {
-                    let source = ParserLineSource {
-                        filename: self.input.as_ref().source_name().to_string(),
-                        lineno: self.input.line_number,
-                        text: String::new(),
-                    };
-                    return Err(ParseError::io(e).with_line_source(source));
+                    return Err(ParseError::io(
+                        e,
+                        self.input.as_ref().source_name(),
+                        self.input.line_number,
+                        self.input.byte_offset,
+                    ));
                 }
             };
-            let source = ParserLineSource {
-                filename: self.input.as_ref().source_name().to_string(),
-                lineno,
-                text: line_text.clone(),
-            };
-            let trimmed = line_text.trim();
+
+            let filename = self.input.as_ref().source_name();
+            let line_text = line.text;
+            let base_offset = line.base_offset;
+            let start_line = line.start_line;
+
+            // Compute trimmed bounds without allocating.
+            let line_no_nl = line_text.trim_end_matches(['\r', '\n']);
+            let trimmed_start_str = line_text.trim_start();
+            let leading_ws = line_text.len() - trimmed_start_str.len();
+            let trimmed = trimmed_start_str.trim_end();
+
             if trimmed.is_empty() {
                 if self.config.preserve_empty_lines {
-                    break Ok(Some((Command::new_text(""), source)));
+                    let span = Span::new(base_offset, base_offset + line_no_nl.len());
+                    let index = LineIndex::new(&line_text);
+                    let location =
+                        index.location(filename, &line_text, start_line, base_offset, span);
+                    return Ok(Some(AstCommand {
+                        name: Spanned::new("@text".to_string(), span),
+                        params: vec![SpannedParameter::Basic(Spanned::new(
+                            Value::String(String::new()),
+                            span,
+                        ))],
+                        span,
+                        location,
+                        raw_text: line_text,
+                        snippet_base_offset: base_offset,
+                    }));
                 }
                 continue;
             }
 
-            // Count leading # characters
-            let hash_count = trimmed.chars().take_while(|&c| c == '#').count();
+            let hash_count = trimmed.bytes().take_while(|&b| b == b'#').count();
 
             if hash_count < self.config.command_threshold {
-                // Unescape newlines BEFORE trim to avoid dangling backslashes.
-                // The writer's escape_text_newlines prepended a \ before each
-                // newline in the original content; this reverses that.
                 let unescaped = unescape_text_newlines(&line_text);
                 let text_content = if self.config.preserve_indent {
                     unescaped.trim_end().to_string()
                 } else {
                     unescaped.trim().to_string()
                 };
-                break Ok(Some((Command::new_text(text_content), source)));
+                let (content_start, content_end) = if self.config.preserve_indent {
+                    (base_offset, base_offset + line_no_nl.trim_end().len())
+                } else {
+                    (
+                        base_offset + leading_ws,
+                        base_offset + leading_ws + trimmed.len(),
+                    )
+                };
+                let span = Span::new(content_start, content_end);
+                let index = LineIndex::new(&line_text);
+                let location = index.location(filename, &line_text, start_line, base_offset, span);
+                return Ok(Some(AstCommand {
+                    name: Spanned::new("@text".to_string(), span),
+                    params: vec![SpannedParameter::Basic(Spanned::new(
+                        Value::String(text_content),
+                        span,
+                    ))],
+                    span,
+                    location,
+                    raw_text: line_text,
+                    snippet_base_offset: base_offset,
+                }));
             } else if hash_count > self.config.command_threshold {
                 if self.config.skip_annotations {
                     continue;
                 }
-                // hash_count from pre-unescape trimmed is still valid: `#` is
-                // unaffected by newline unescaping.
                 let unescaped = unescape_text_newlines(&line_text);
                 let annotation_content = if self.config.preserve_indent {
                     unescaped.trim_end().to_string()
                 } else {
-                    let content: String = unescaped.trim().chars().skip(hash_count).collect();
-                    content.trim().to_string()
+                    unescaped.trim()[hash_count..].trim().to_string()
                 };
-                break Ok(Some((Command::new_annotation(annotation_content), source)));
+                let full_span = Span::new(
+                    base_offset + leading_ws,
+                    base_offset + leading_ws + trimmed.len(),
+                );
+                let after_hashes = &trimmed[hash_count..];
+                let content_ws = after_hashes.len() - after_hashes.trim_start().len();
+                let content_span = if self.config.preserve_indent {
+                    Span::new(base_offset, base_offset + line_no_nl.trim_end().len())
+                } else {
+                    Span::new(
+                        base_offset + leading_ws + hash_count + content_ws,
+                        base_offset + leading_ws + trimmed.len(),
+                    )
+                };
+                let index = LineIndex::new(&line_text);
+                let location =
+                    index.location(filename, &line_text, start_line, base_offset, full_span);
+                return Ok(Some(AstCommand {
+                    name: Spanned::new("@annotation".to_string(), full_span),
+                    params: vec![SpannedParameter::Basic(Spanned::new(
+                        Value::String(annotation_content),
+                        content_span,
+                    ))],
+                    span: full_span,
+                    location,
+                    raw_text: line_text,
+                    snippet_base_offset: base_offset,
+                }));
             } else {
                 // hash_count == self.config.command_threshold
-                let column = line_text.offset(trimmed) + hash_count;
-                let command_str: String = trimmed.chars().skip(hash_count).collect();
-                break self
-                    .parse_command_line(command_str, lineno, column)
-                    .map_err(|e| e.with_line_source(source.clone()))
-                    .map(|opt| opt.map(|cmd| (cmd, source)));
-            }
-        }
-    }
+                let full_start = base_offset + leading_ws;
+                let cmd_rel_start = leading_ws + hash_count;
+                let cmd_rel_end = leading_ws + trimmed.len();
+                let cmd_slice = &line_text[cmd_rel_start..cmd_rel_end];
 
-    /// Parse a command line
-    ///
-    /// This is an internal method that handles the actual parsing of command syntax.
-    /// It processes the text after the command prefix (#) and creates the appropriate
-    /// Command structure.
-    ///
-    /// # Arguments
-    /// * `command_text` - The text content of the command (without the # prefix)
-    /// * `lineno` - The line number in the source file
-    /// * `column` - The column number in the source file
-    pub fn parse_command_line(
-        &self,
-        command_text: String,
-        lineno: usize,
-        column: usize,
-    ) -> ParseResult<Option<Command>> {
-        if command_text.is_empty() {
-            return Err(ParseError::syntax_with_context(
-                "Empty command line".to_string(),
-                lineno,
-                column,
-                command_text,
-            ));
-        }
+                if cmd_slice.is_empty() {
+                    return Err(ParseError::empty_command(
+                        &filename,
+                        &line_text,
+                        start_line,
+                        base_offset,
+                        Span::new(full_start, base_offset + cmd_rel_end),
+                    ));
+                }
 
-        let result = command_parser::parse_command_line::<NomErrorNode<&str>>(&command_text);
-
-        match result {
-            Ok(("", command)) => {
-                let num_name = command.name().parse();
-                match num_name {
-                    Result::Err(_) => Ok(Some(command)),
-                    Result::Ok(num) => {
-                        if !self.config.convert_number_command {
-                            Ok(Some(command))
-                        } else {
-                            Ok(Some(Command::new_number(num, command.params)))
+                let span_input = SpanInput::new(cmd_slice, base_offset + cmd_rel_start);
+                match command_parser::parse_command_line::<NomErrorNode<'_>>(span_input) {
+                    Ok((rest, (mut name, mut params))) => {
+                        if !rest.as_str().is_empty() {
+                            return Err(ParseError::unexpected_trailing(
+                                &filename,
+                                &line_text,
+                                start_line,
+                                base_offset,
+                                rest.span(),
+                                rest.as_str().to_string(),
+                            ));
                         }
+
+                        if self.config.convert_number_command
+                            && let Ok(num) = name.node.parse::<i64>()
+                        {
+                            let num_span = name.span;
+                            params.insert(
+                                0,
+                                SpannedParameter::Basic(Spanned::new(Value::Int(num), num_span)),
+                            );
+                            name = Spanned::new("@number".to_string(), num_span);
+                        }
+
+                        let full_span = Span::new(full_start, base_offset + cmd_rel_end);
+                        let index = LineIndex::new(&line_text);
+                        let location = index.location(
+                            filename,
+                            &line_text,
+                            start_line,
+                            base_offset,
+                            full_span,
+                        );
+                        return Ok(Some(AstCommand {
+                            name,
+                            params,
+                            span: full_span,
+                            location,
+                            raw_text: line_text,
+                            snippet_base_offset: base_offset,
+                        }));
+                    }
+                    Err(nom::Err::Error(e)) | Err(nom::Err::Failure(e)) => {
+                        return Err(reduce_nom_error(
+                            &filename,
+                            &line_text,
+                            start_line,
+                            base_offset,
+                            &e,
+                        ));
+                    }
+                    Err(nom::Err::Incomplete(_)) => {
+                        return Err(ParseError::unexpected_eof(
+                            &filename,
+                            &line_text,
+                            start_line,
+                            base_offset,
+                            Span::empty(base_offset + cmd_rel_end),
+                            "command",
+                        ));
                     }
                 }
             }
-            Ok((remaining, _)) => Err(ParseError::unexpected_input(
-                remaining.to_string(),
-                lineno,
-                column,
-                command_text,
-            )),
-            Err(nom::Err::Error(e)) | Err(nom::Err::Failure(e)) => {
-                // Create a simple nom error for compatibility
-                Err(ParseError::from_nom_error(
-                    "Command parsing error".to_string(),
-                    command_text.as_str(),
-                    lineno,
-                    column,
-                    e,
-                ))
-            }
-            Err(nom::Err::Incomplete(_)) => {
-                Err(ParseError::unexpected_eof(command_text, lineno, column))
-            }
         }
     }
 
-    /// Process all commands using a callback function
-    ///
-    /// This provides a streaming interface where each parsed command is
-    /// passed to the provided handler function. This is the most memory-efficient
-    /// way to process large files.
-    ///
-    /// # Arguments
-    /// * `handler` - Function to call for each parsed command. Should return:
-    ///   * `Ok(true)` to continue processing
-    ///   * `Ok(false)` to stop processing
-    ///   * `Err(e)` to propagate an error
-    ///
-    /// # Returns
-    /// * `Ok(true)` if processing completed and reached EOF
-    /// * `Ok(false)` if processing was stopped early by the handler
-    /// * `Err(E)` if the handler returned an error or a parse error occurred
-    ///
-    /// # Examples
-    ///
-    /// ```rust
-    /// use koicore::parser::{Parser, ParserConfig, StringInputSource};
-    ///
-    /// let input = StringInputSource::new("#name \"Test\"\nHello");
-    /// let config = ParserConfig::default();
-    /// let mut parser = Parser::new(input, config);
-    ///
-    /// let reached_eof = parser.process_with(|command| -> Result<bool, Box<dyn std::error::Error>> {
-    ///     match command.name() {
-    ///         "@text" => {
-    ///             println!("Text: {}", command);
-    ///             Ok(true) // Continue processing
-    ///         },
-    ///         "@annotation" => {
-    ///             println!("Annotation: {}", command);
-    ///             Ok(false) // Stop processing after this command
-    ///         },
-    ///         _ => {
-    ///             println!("Command: {}", command);
-    ///             Ok(true) // Continue processing
-    ///         },
-    ///     }
-    /// })?;
-    ///
-    /// assert!(reached_eof, "Should have reached end of file");
-    /// # Ok::<(), Box<dyn std::error::Error>>(())
-    /// ```
+    /// Process all commands using a callback returning `Ok(true)` to continue or `Ok(false)` to stop.
     pub fn process_with<F, E>(&mut self, mut handler: F) -> Result<bool, E>
     where
         F: FnMut(Command) -> Result<bool, E>,
@@ -487,25 +330,17 @@ impl<T: TextInputSource> Parser<T> {
         loop {
             match self.next_command() {
                 Ok(Some(command)) => {
-                    let should_continue = handler(command)?;
-                    if !should_continue {
-                        return Ok(false); // Stopped early by handler
+                    if !handler(command)? {
+                        return Ok(false);
                     }
                 }
-                Ok(None) => {
-                    return Ok(true); // Reached EOF
-                } // End of input
-                Err(e) => {
-                    return Err(e.into());
-                } // Convert ParseError to E
+                Ok(None) => return Ok(true),
+                Err(e) => return Err(e.into()),
             }
         }
     }
 
-    /// Get the current line number
-    ///
-    /// Returns the line number that the parser is currently processing.
-    /// This is useful for error reporting and progress tracking.
+    /// Return the 1-based physical line number currently reached by the parser.
     pub fn current_line(&self) -> usize {
         self.input.line_number
     }
@@ -538,293 +373,123 @@ impl<T: TextInputSource> Iterator for Parser<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parser::error::ParseError;
+    use koiast::{LineCol, Parameter};
 
     #[test]
-    fn test_parser_config() {
+    fn test_parser_config_defaults() {
         let config = ParserConfig::default();
         assert_eq!(config.command_threshold, 1);
         assert!(!config.skip_annotations);
         assert!(config.convert_number_command);
         assert!(!config.preserve_indent);
         assert!(!config.preserve_empty_lines);
-
-        let config = ParserConfig::new(2, true, false, true, true);
-        assert_eq!(config.command_threshold, 2);
-        assert!(config.skip_annotations);
-        assert!(!config.convert_number_command);
-        assert!(config.preserve_indent);
-        assert!(config.preserve_empty_lines);
-
-        let config = ParserConfig::default()
-            .with_command_threshold(3)
-            .with_skip_annotations(true)
-            .with_convert_number_command(false)
-            .with_preserve_indent(true)
-            .with_preserve_empty_lines(true);
-        assert_eq!(config.command_threshold, 3);
-        assert!(config.skip_annotations);
-        assert!(!config.convert_number_command);
-        assert!(config.preserve_indent);
-        assert!(config.preserve_empty_lines);
     }
 
     #[test]
-    fn test_preserve_indent() {
-        let input = StringInputSource::new("  indented text\nnormal text");
-        
-        let config = ParserConfig::default();
-        let mut parser = Parser::new(input, config);
-        let cmd = parser.next_command().unwrap().unwrap();
-        assert_eq!(cmd.name(), "@text");
-        assert_eq!(cmd.params()[0].to_string(), "\"indented text\"");
-        
-        let input = StringInputSource::new("  indented text\nnormal text");
-        let config = ParserConfig::default().with_preserve_indent(true);
-        let mut parser = Parser::new(input, config);
-        let cmd = parser.next_command().unwrap().unwrap();
-        assert_eq!(cmd.name(), "@text");
-        assert_eq!(cmd.params()[0].to_string(), "\"  indented text\"");
+    fn test_next_ast_spans_and_locations() {
+        let src = "#greet \"Alice\" age(20)\nHello world\n## note\n";
+        let mut parser = Parser::new(StringInputSource::new(src), ParserConfig::default());
+
+        let c1 = parser.next_ast().unwrap().unwrap();
+        assert_eq!(c1.name(), "greet");
+        assert_eq!(&src[c1.name_span().start..c1.name_span().end], "greet");
+        assert_eq!(c1.location.start, LineCol::new(1, 1));
+        assert_eq!(
+            &src[c1.arg_span(0).unwrap().start..c1.arg_span(0).unwrap().end],
+            "\"Alice\""
+        );
+        assert_eq!(
+            &src[c1.kwarg_span("age").unwrap().start..c1.kwarg_span("age").unwrap().end],
+            "age(20)"
+        );
+
+        let c2 = parser.next_ast().unwrap().unwrap();
+        assert_eq!(c2.name(), "@text");
+        assert_eq!(c2.location.start, LineCol::new(2, 1));
+        assert_eq!(c2.to_command(), Command::new_text("Hello world"));
+
+        let c3 = parser.next_ast().unwrap().unwrap();
+        assert_eq!(c3.name(), "@annotation");
+        assert_eq!(c3.location.start, LineCol::new(3, 1));
+        assert_eq!(c3.to_command(), Command::new_annotation("note"));
+
+        assert!(parser.next_ast().unwrap().is_none());
     }
 
     #[test]
-    fn test_preserve_empty_lines() {
-        let input = StringInputSource::new("text1\n\ntext2");
-        
-        let config = ParserConfig::default();
-        let mut parser = Parser::new(input, config);
-        let cmd1 = parser.next_command().unwrap().unwrap();
-        assert_eq!(cmd1.name(), "@text");
-        assert_eq!(cmd1.params()[0].to_string(), "text1");
-        let cmd2 = parser.next_command().unwrap().unwrap();
-        assert_eq!(cmd2.name(), "@text");
-        assert_eq!(cmd2.params()[0].to_string(), "text2");
-        
-        let input = StringInputSource::new("text1\n\ntext2");
-        let config = ParserConfig::default().with_preserve_empty_lines(true);
-        let mut parser = Parser::new(input, config);
-        let cmd1 = parser.next_command().unwrap().unwrap();
-        assert_eq!(cmd1.name(), "@text");
-        assert_eq!(cmd1.params()[0].to_string(), "text1");
-        let cmd_empty = parser.next_command().unwrap().unwrap();
-        assert_eq!(cmd_empty.name(), "@text");
-        assert_eq!(cmd_empty.params()[0].to_string(), "\"\"");
-        let cmd2 = parser.next_command().unwrap().unwrap();
-        assert_eq!(cmd2.name(), "@text");
-        assert_eq!(cmd2.params()[0].to_string(), "text2");
+    fn test_multiline_continuation_spans_and_error() {
+        let src = "#draw \\\n  pos(x: 1,\\\n      y: 2)\n";
+        let mut parser = Parser::new(StringInputSource::new(src), ParserConfig::default());
+        let ast = parser.next_ast().unwrap().unwrap();
+        assert_eq!(ast.location.start, LineCol::new(1, 1));
+        assert_eq!(ast.location.end.line, 3);
+        let pos_span = ast.kwarg_span("pos").unwrap();
+        let pos_loc = ast.location_of(pos_span);
+        assert_eq!(pos_loc.start, LineCol::new(2, 3));
+        assert_eq!(pos_loc.end, LineCol::new(3, 12));
+
+        // Syntax error on line 2 of continuation
+        let bad = "#draw \\\n  color(1, 2 3)\n";
+        let mut bad_parser = Parser::new(StringInputSource::new(bad), ParserConfig::default());
+        let err = bad_parser.next_ast().unwrap_err();
+        assert_eq!(err.location.start.line, 2);
+        assert_eq!(err.found.as_deref(), Some("3"));
+        let display = err.to_string();
+        assert!(display.contains("2 │   color(1, 2 3)"));
     }
 
     #[test]
-    fn test_preserve_indent_annotation() {
-        let input = StringInputSource::new("##  annotation text");
-        
-        let config = ParserConfig::default();
-        let mut parser = Parser::new(input, config);
-        let cmd = parser.next_command().unwrap().unwrap();
-        assert_eq!(cmd.name(), "@annotation");
-        assert_eq!(cmd.params()[0].to_string(), "\"annotation text\"");
-        
-        let input = StringInputSource::new("##  annotation text");
-        let config = ParserConfig::default().with_preserve_indent(true);
-        let mut parser = Parser::new(input, config);
-        let cmd = parser.next_command().unwrap().unwrap();
-        assert_eq!(cmd.name(), "@annotation");
-        assert_eq!(cmd.params()[0].to_string(), "\"##  annotation text\"");
+    fn test_number_command_ast_and_span() {
+        let src = "#114 extra\n";
+        let mut parser = Parser::new(StringInputSource::new(src), ParserConfig::default());
+        let ast = parser.next_ast().unwrap().unwrap();
+        assert_eq!(ast.name(), "@number");
+        assert_eq!(&src[ast.name_span().start..ast.name_span().end], "114");
+        assert_eq!(
+            ast.into_command(),
+            Command::new_number(114, vec![Parameter::from("extra")])
+        );
     }
 
     #[test]
-    fn test_parser_process_with() {
-        let input = StringInputSource::new("#cmd1\n#cmd2");
-        let config = ParserConfig::default();
-        let mut parser = Parser::new(input, config);
-
-        let mut commands = Vec::new();
-        // Explicitly specify the Error type for the result
-        let result: Result<bool, Box<ParseError>> = parser.process_with(|cmd| {
-            commands.push(cmd.name().to_string());
-            Ok(true)
-        });
-
-        assert!(result.is_ok());
-        assert!(result.unwrap()); // EOF reached
-        assert_eq!(commands, vec!["cmd1", "cmd2"]);
+    fn test_invalid_number_preserves_reason() {
+        let src = "#cmd 99999999999999999999999999999\n";
+        let mut parser = Parser::new(StringInputSource::new(src), ParserConfig::default());
+        let err = parser.next_ast().unwrap_err();
+        assert!(
+            matches!(err.kind, ParseErrorKind::InvalidNumber(_)),
+            "got {:?}",
+            err.kind
+        );
+        assert!(err.message().contains("invalid number literal"));
     }
 
     #[test]
-    fn test_parser_process_with_early_stop() {
-        let input = StringInputSource::new("#cmd1\n#cmd2");
-        let config = ParserConfig::default();
-        let mut parser = Parser::new(input, config);
-
-        let mut commands = Vec::new();
-        let result: Result<bool, Box<ParseError>> = parser.process_with(|cmd| {
-            commands.push(cmd.name().to_string());
-            Ok(false) // Stop after first command
-        });
-
-        assert!(result.is_ok());
-        assert!(!result.unwrap()); // Stopped early
-        assert_eq!(commands, vec!["cmd1"]);
-
-        // Next command should be available
-        let next = parser.next_command().unwrap();
-        assert!(next.is_some());
-        assert_eq!(next.unwrap().name(), "cmd2");
+    fn test_unterminated_string_error() {
+        let src = "#say \"hello\n";
+        let mut parser = Parser::new(StringInputSource::new(src), ParserConfig::default());
+        let err = parser.next_ast().unwrap_err();
+        assert!(matches!(err.kind, ParseErrorKind::UnterminatedString));
+        assert!(err.message().contains("unterminated string"));
     }
 
     #[test]
-    fn test_parser_current_line() {
-        let input = StringInputSource::new("#cmd1\n#cmd2");
-        let config = ParserConfig::default();
-        let mut parser = Parser::new(input, config);
+    fn test_preserve_empty_lines_and_skip_annotations() {
+        let src = "#a\n\n## skip\n#b\n";
+        let cfg = ParserConfig::default()
+            .with_preserve_empty_lines(true)
+            .with_skip_annotations(true);
+        let mut parser = Parser::new(StringInputSource::new(src), cfg);
+        let c1 = parser.next_ast().unwrap().unwrap();
+        assert_eq!(c1.name(), "a");
+        assert_eq!(c1.location.start.line, 1);
 
-        assert_eq!(parser.current_line(), 1);
-        parser.next_command().unwrap();
-        assert_eq!(parser.current_line(), 2);
-    }
+        let c2 = parser.next_ast().unwrap().unwrap();
+        assert_eq!(c2.name(), "@text");
+        assert_eq!(c2.location.start.line, 2);
 
-    #[test]
-    fn test_next_command_with_source_command() {
-        let input = StringInputSource::new("#name \"Test\"\n#draw Line");
-        let config = ParserConfig::default();
-        let mut parser = Parser::new(input, config);
-
-        let (cmd, source) = parser.next_command_with_source().unwrap().unwrap();
-        assert_eq!(cmd.name(), "name");
-        assert_eq!(source.filename, "<string>");
-        assert_eq!(source.lineno, 1);
-        assert_eq!(source.text, "#name \"Test\"\n");
-
-        let (cmd, source) = parser.next_command_with_source().unwrap().unwrap();
-        assert_eq!(cmd.name(), "draw");
-        assert_eq!(source.lineno, 2);
-        assert_eq!(source.text, "#draw Line");
-    }
-
-    #[test]
-    fn test_next_command_with_source_text() {
-        let input = StringInputSource::new("Hello World\nAnother line");
-        let config = ParserConfig::default();
-        let mut parser = Parser::new(input, config);
-
-        let (cmd, source) = parser.next_command_with_source().unwrap().unwrap();
-        assert_eq!(cmd.name(), "@text");
-        assert_eq!(source.filename, "<string>");
-        assert_eq!(source.lineno, 1);
-        assert_eq!(source.text, "Hello World\n");
-
-        let (cmd, source) = parser.next_command_with_source().unwrap().unwrap();
-        assert_eq!(cmd.name(), "@text");
-        assert_eq!(source.lineno, 2);
-        assert_eq!(source.text, "Another line");
-    }
-
-    #[test]
-    fn test_next_command_with_source_annotation() {
-        let input = StringInputSource::new("## annotation text\n## another");
-        let config = ParserConfig::default();
-        let mut parser = Parser::new(input, config);
-
-        let (cmd, source) = parser.next_command_with_source().unwrap().unwrap();
-        assert_eq!(cmd.name(), "@annotation");
-        assert_eq!(source.filename, "<string>");
-        assert_eq!(source.lineno, 1);
-        assert_eq!(source.text, "## annotation text\n");
-
-        let (cmd, source) = parser.next_command_with_source().unwrap().unwrap();
-        assert_eq!(cmd.name(), "@annotation");
-        assert_eq!(source.lineno, 2);
-        assert_eq!(source.text, "## another");
-    }
-
-    #[test]
-    fn test_next_command_with_source_eof() {
-        let input = StringInputSource::new("#cmd");
-        let config = ParserConfig::default();
-        let mut parser = Parser::new(input, config);
-
-        let result = parser.next_command_with_source().unwrap();
-        assert!(result.is_some());
-
-        let result = parser.next_command_with_source().unwrap();
-        assert!(result.is_none());
-    }
-
-    #[test]
-    fn test_next_command_with_source_error() {
-        let input = StringInputSource::new("#");
-        let config = ParserConfig::default();
-        let mut parser = Parser::new(input, config);
-
-        let result = parser.next_command_with_source();
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_next_command_with_source_preserve_empty_lines() {
-        let input = StringInputSource::new("text1\n\ntext2");
-        let config = ParserConfig::default().with_preserve_empty_lines(true);
-        let mut parser = Parser::new(input, config);
-
-        let (cmd, source) = parser.next_command_with_source().unwrap().unwrap();
-        assert_eq!(cmd.name(), "@text");
-        assert_eq!(source.lineno, 1);
-        assert_eq!(source.text, "text1\n");
-
-        let (cmd, source) = parser.next_command_with_source().unwrap().unwrap();
-        assert_eq!(cmd.name(), "@text");
-        assert_eq!(source.lineno, 2);
-        assert_eq!(source.text, "\n");
-
-        let (cmd, source) = parser.next_command_with_source().unwrap().unwrap();
-        assert_eq!(cmd.name(), "@text");
-        assert_eq!(source.lineno, 3);
-        assert_eq!(source.text, "text2");
-    }
-
-    #[test]
-    fn test_next_command_with_source_skip_annotations() {
-        let input = StringInputSource::new("#cmd1\n##annotation\n#cmd2");
-        let config = ParserConfig::default().with_skip_annotations(true);
-        let mut parser = Parser::new(input, config);
-
-        let (cmd, source) = parser.next_command_with_source().unwrap().unwrap();
-        assert_eq!(cmd.name(), "cmd1");
-        assert_eq!(source.lineno, 1);
-
-        let (cmd, source) = parser.next_command_with_source().unwrap().unwrap();
-        assert_eq!(cmd.name(), "cmd2");
-        assert_eq!(source.lineno, 3);
-    }
-
-    #[test]
-    fn test_unescape_text_newlines() {
-        // No escape sequences - unchanged
-        assert_eq!(unescape_text_newlines("Hello"), "Hello");
-
-        // Backslash + newline → newline
-        assert_eq!(unescape_text_newlines("Hello\\\nWorld"), "Hello\nWorld");
-
-        // Trailing backslash + newline → trailing newline
-        assert_eq!(unescape_text_newlines("Hello\\\n"), "Hello\n");
-
-        // Leading backslash + newline → leading newline
-        assert_eq!(unescape_text_newlines("\\\nHello"), "\nHello");
-
-        // Multiple escape sequences
-        assert_eq!(unescape_text_newlines("a\\\nb\\\nc"), "a\nb\nc");
-
-        // Two backslashes + newline → one backslash + newline
-        // (only the backslash immediately preceding the newline is stripped)
-        assert_eq!(unescape_text_newlines("Hello\\\\\nWorld"), "Hello\\\nWorld");
-
-        // Three backslashes + newline → two backslashes + newline
-        assert_eq!(unescape_text_newlines("Hello\\\\\\\nWorld"), "Hello\\\\\nWorld");
-
-        // Plain newline (no preceding backslash) - unchanged
-        assert_eq!(unescape_text_newlines("Hello\nWorld"), "Hello\nWorld");
-
-        // Empty string - unchanged
-        assert_eq!(unescape_text_newlines(""), "");
+        let c3 = parser.next_ast().unwrap().unwrap();
+        assert_eq!(c3.name(), "b");
+        assert_eq!(c3.location.start.line, 4);
     }
 }

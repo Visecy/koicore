@@ -1,0 +1,19 @@
+[package]
+name = "koiast"
+description = "Core AST, span, and diagnostic types for KoiLang"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+authors = ["Ovizro <ovizro@visecy.org>"]
+repository = "https://github.com/Visecy/koicore"
+keywords = ["KoiLang", "ast", "span", "markup-language"]
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"], optional = true }
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dev-dependencies]
+serde_json = "1.0"

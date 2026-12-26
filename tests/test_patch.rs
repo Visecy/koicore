@@ -12,7 +12,7 @@ fn cmd(name: &str, params: Vec<&str>) -> Command {
 fn parse_all(source: &str) -> Vec<Command> {
     let mut parser = Parser::new(StringInputSource::new(source), ParserConfig::default());
     let mut commands = Vec::new();
-    while let Some((command, _)) = parser.next_command_with_source().unwrap() {
+    while let Some(command) = parser.next_command().unwrap() {
         commands.push(command);
     }
     commands
@@ -191,7 +191,7 @@ fn crlf_raw_text_newlines_reparse_with_bufread_wrapper() {
         BufReadWrapper(Cursor::new(output.clone().into_bytes())),
         ParserConfig::default(),
     );
-    let (command, _) = parser.next_command_with_source().unwrap().unwrap();
+    let command = parser.next_command().unwrap().unwrap();
     assert_eq!(command, Command::new_text("Hello\nWorld"));
 }
 
