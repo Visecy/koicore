@@ -28,7 +28,7 @@ pub enum Anchor {
         expect: Option<Expected>,
     },
     /// 0-based index into the parsed command stream, in the order produced by
-    /// [`Parser::next_command_with_source`](crate::parser::Parser::next_command_with_source).
+    /// [`Parser::next_ast`](crate::parser::Parser::next_ast).
     ///
     /// Requires the source to be parseable when the patch is applied.
     Command {
@@ -698,10 +698,11 @@ fn parse_commands(
     let normalized = source.replace("\r\n", "\n");
     let mut parser = Parser::new(StringInputSource::new(&normalized), config.clone());
     let mut commands = Vec::new();
-    while let Some((command, line_source)) = parser.next_command_with_source()? {
+    while let Some(ast) = parser.next_ast()? {
+        let start_lineno = ast.location.start.line;
         commands.push(ParsedCommand {
-            command,
-            start_lineno: line_source.lineno,
+            command: ast.into_command(),
+            start_lineno,
         });
     }
     Ok(commands)
@@ -713,8 +714,8 @@ fn parse_group_command(
 ) -> Result<Option<Command>, Box<ParseError>> {
     let normalized = raw.replace("\r\n", "\n");
     let mut parser = Parser::new(StringInputSource::new(&normalized), config.clone());
-    let first = parser.next_command_with_source()?;
-    Ok(first.map(|(command, _)| command))
+    let first = parser.next_command()?;
+    Ok(first)
 }
 
 impl From<Box<ParseError>> for PatchError {
@@ -2162,7 +2163,7 @@ mod tests {
         assert_eq!(output, "Hello\\\nWorld\n");
 
         let mut parser = Parser::new(StringInputSource::new(&output), ParserConfig::default());
-        let (command, _) = parser.next_command_with_source().unwrap().unwrap();
+        let command = parser.next_command().unwrap().unwrap();
         assert_eq!(command, Command::new_text("Hello\nWorld"));
     }
 

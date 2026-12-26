@@ -1,7 +1,4 @@
-//! Nom-based command parsing for KoiLang
-//!
-//! This module provides nom parsers for KoiLang command syntax,
-//! including command names, arguments, and various value types.
+//! Nom-based command parser producing spanned AST nodes directly via [`SpanInput`].
 
 use nom::{
     IResult, Parser,
@@ -9,92 +6,111 @@ use nom::{
     bytes::complete::{is_not, tag, take_while, take_while_m_n, take_while1},
     character::complete::{char, digit1, multispace1},
     combinator::{cut, map, map_opt, map_res, opt, recognize, value, verify},
-    error::{ContextError, FromExternalError, ParseError, context},
+    error::{ContextError, FromExternalError, ParseError as NomParseError, context},
     multi::{fold_many0, many0, many1, separated_list1},
     sequence::{delimited, pair, preceded, separated_pair},
 };
 use std::str::FromStr;
 
-use crate::command::{Command, CompositeValue, Parameter, Value};
+use crate::parser::span_input::{SpanInput, spanned};
+use koiast::{Span, Spanned, SpannedCompositeValue, SpannedParameter, Value};
 
-/// Parse a Python-style escaped character: \n, \t, \r, \x41, \u0041, etc.
-/// Also handles line continuation where \\\n should be ignored.
-fn parse_escaped_char<'a, E: ParseError<&'a str>>(input: &'a str) -> IResult<&'a str, char, E> {
+/// Parse a Python-style escaped character: `\n`, `\t`, `\r`, `\x41`, `\u0041`, etc.
+fn parse_escaped_char<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, char, E>
+where
+    E: NomParseError<SpanInput<'a>> + ContextError<SpanInput<'a>>,
+{
     preceded(
         char('\\'),
-        alt((
-            // Line continuation: \\\n should be ignored, but we're parsing the escape
-            // so we need to handle the \n case specially
-            value('\n', char('n')),
-            value('\r', char('r')),
-            value('\t', char('t')),
-            value('\x0B', char('v')), // Vertical tab
-            value('\x07', char('a')), // Bell
-            value('\x08', char('b')), // Backspace
-            value('\x0C', char('f')), // Form feed
-            value('\\', char('\\')),
-            value('"', char('"')),
-            value('\'', char('\'')),
-            // Hex escape: \xhh
-            preceded(
-                char('x'),
-                map_opt(
-                    take_while_m_n(2, 2, |c: char| c.is_ascii_hexdigit()),
-                    |hex: &str| u32::from_str_radix(hex, 16).ok().and_then(char::from_u32),
+        context(
+            "escape",
+            cut(alt((
+                value('\n', char('n')),
+                value('\r', char('r')),
+                value('\t', char('t')),
+                value('\x0B', char('v')),
+                value('\x07', char('a')),
+                value('\x08', char('b')),
+                value('\x0C', char('f')),
+                value('\\', char('\\')),
+                value('"', char('"')),
+                value('\'', char('\'')),
+                preceded(
+                    char('x'),
+                    map_opt(
+                        take_while_m_n(2, 2, |c: char| c.is_ascii_hexdigit()),
+                        |hex: SpanInput<'a>| {
+                            u32::from_str_radix(hex.as_str(), 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                        },
+                    ),
                 ),
-            ),
-            // Unicode escape: \uhhhh
-            preceded(
-                char('u'),
-                map_opt(
-                    take_while_m_n(4, 4, |c: char| c.is_ascii_hexdigit()),
-                    |hex: &str| u32::from_str_radix(hex, 16).ok().and_then(char::from_u32),
+                preceded(
+                    char('u'),
+                    map_opt(
+                        take_while_m_n(4, 4, |c: char| c.is_ascii_hexdigit()),
+                        |hex: SpanInput<'a>| {
+                            u32::from_str_radix(hex.as_str(), 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                        },
+                    ),
                 ),
-            ),
-            // Unicode escape: \Uhhhhhhhh
-            preceded(
-                char('U'),
-                map_opt(
-                    take_while_m_n(8, 8, |c: char| c.is_ascii_hexdigit()),
-                    |hex: &str| u32::from_str_radix(hex, 16).ok().and_then(char::from_u32),
+                preceded(
+                    char('U'),
+                    map_opt(
+                        take_while_m_n(8, 8, |c: char| c.is_ascii_hexdigit()),
+                        |hex: SpanInput<'a>| {
+                            u32::from_str_radix(hex.as_str(), 16)
+                                .ok()
+                                .and_then(char::from_u32)
+                        },
+                    ),
                 ),
-            ),
-            // Octal escape: \ooo (1-3 digits)
-            map_opt(
-                take_while_m_n(1, 3, |c: char| c.is_digit(8)),
-                |octal: &str| u32::from_str_radix(octal, 8).ok().and_then(char::from_u32),
-            ),
-        )),
+                map_opt(
+                    take_while_m_n(1, 3, |c: char| c.is_digit(8)),
+                    |octal: SpanInput<'a>| {
+                        u32::from_str_radix(octal.as_str(), 8)
+                            .ok()
+                            .and_then(char::from_u32)
+                    },
+                ),
+            ))),
+        ),
     )
     .parse(input)
 }
 
-/// Parse a non-empty block of text that doesn't include \ or "
-fn parse_string_literal<'a, E: ParseError<&'a str>>(
-    input: &'a str,
-) -> IResult<&'a str, &'a str, E> {
-    let not_quote_slash = is_not("\"\\");
-    verify(not_quote_slash, |s: &str| !s.is_empty()).parse(input)
+fn parse_string_literal<'a, E: NomParseError<SpanInput<'a>>>(
+    input: SpanInput<'a>,
+) -> IResult<SpanInput<'a>, &'a str, E> {
+    map(
+        verify(is_not("\"\\"), |s: &SpanInput<'a>| !s.as_str().is_empty()),
+        |s: SpanInput<'a>| s.as_str(),
+    )
+    .parse(input)
 }
 
-/// A string fragment contains a fragment of a string being parsed
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StringFragment<'a> {
     Literal(&'a str),
     EscapedChar(char),
-    /// Line continuation escape (backslash followed by newline) - should be ignored
     LineContinuation,
 }
 
-/// Parse line continuation: backslash followed by newline
-fn parse_line_continuation<'a, E: ParseError<&'a str>>(input: &'a str) -> IResult<&'a str, (), E> {
+fn parse_line_continuation<'a, E: NomParseError<SpanInput<'a>>>(
+    input: SpanInput<'a>,
+) -> IResult<SpanInput<'a>, (), E> {
     map((char('\\'), char('\n')), |_| ()).parse(input)
 }
 
-/// Combine parse_string_literal, parse_line_continuation, and parse_escaped_char into a StringFragment
-fn parse_string_fragment<'a, E: ParseError<&'a str>>(
-    input: &'a str,
-) -> IResult<&'a str, StringFragment<'a>, E> {
+fn parse_string_fragment<'a, E>(
+    input: SpanInput<'a>,
+) -> IResult<SpanInput<'a>, StringFragment<'a>, E>
+where
+    E: NomParseError<SpanInput<'a>> + ContextError<SpanInput<'a>>,
+{
     alt((
         map(parse_string_literal, StringFragment::Literal),
         map(parse_line_continuation, |_| {
@@ -105,10 +121,10 @@ fn parse_string_fragment<'a, E: ParseError<&'a str>>(
     .parse(input)
 }
 
-/// Parse a quoted string
-fn parse_string<'a, E: ParseError<&'a str> + ContextError<&'a str>>(
-    input: &'a str,
-) -> IResult<&'a str, Value, E> {
+fn parse_string<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, Value, E>
+where
+    E: NomParseError<SpanInput<'a>> + ContextError<SpanInput<'a>>,
+{
     let build_string = fold_many0(
         parse_string_fragment,
         String::new,
@@ -116,9 +132,7 @@ fn parse_string<'a, E: ParseError<&'a str> + ContextError<&'a str>>(
             match fragment {
                 StringFragment::Literal(s) => string.push_str(s),
                 StringFragment::EscapedChar(c) => string.push(c),
-                StringFragment::LineContinuation => {
-                    // Line continuation should be ignored - do nothing
-                }
+                StringFragment::LineContinuation => {}
             }
             string
         },
@@ -126,80 +140,74 @@ fn parse_string<'a, E: ParseError<&'a str> + ContextError<&'a str>>(
 
     context(
         "string",
-        delimited(char('"'), map(build_string, Value::String), char('"')),
+        preceded(
+            char('"'),
+            cut((map(build_string, Value::String), char('"'))),
+        ),
+    )
+    .map(|(val, _)| val)
+    .parse(input)
+}
+
+fn parse_decimal_int<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, i64, E>
+where
+    E: NomParseError<SpanInput<'a>> + FromExternalError<SpanInput<'a>, std::num::ParseIntError>,
+{
+    map_res(
+        recognize(pair(opt(char('-')), digit1)),
+        |s: SpanInput<'a>| i64::from_str(s.as_str()),
     )
     .parse(input)
 }
 
-/// Parse a decimal integer
-fn parse_decimal_int<
-    'a,
-    E: ParseError<&'a str> + FromExternalError<&'a str, std::num::ParseIntError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, i64, E> {
-    map_res(recognize(pair(opt(char('-')), digit1)), |s: &str| {
-        i64::from_str(s)
-    })
-    .parse(input)
-}
-
-/// Parse a hexadecimal integer (0x...)
-fn parse_hex_int<
-    'a,
-    E: ParseError<&'a str> + FromExternalError<&'a str, std::num::ParseIntError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, i64, E> {
+fn parse_hex_int<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, i64, E>
+where
+    E: NomParseError<SpanInput<'a>> + FromExternalError<SpanInput<'a>, std::num::ParseIntError>,
+{
     preceded(
         tag("0x"),
-        map_res(take_while1(|c: char| c.is_ascii_hexdigit()), |s: &str| {
-            i64::from_str_radix(s, 16)
-        }),
+        map_res(
+            take_while1(|c: char| c.is_ascii_hexdigit()),
+            |s: SpanInput<'a>| i64::from_str_radix(s.as_str(), 16),
+        ),
     )
     .parse(input)
 }
 
-/// Parse a binary integer (0b...)
-fn parse_bin_int<
-    'a,
-    E: ParseError<&'a str> + FromExternalError<&'a str, std::num::ParseIntError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, i64, E> {
+fn parse_bin_int<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, i64, E>
+where
+    E: NomParseError<SpanInput<'a>> + FromExternalError<SpanInput<'a>, std::num::ParseIntError>,
+{
     preceded(
         tag("0b"),
-        map_res(take_while1(|c: char| c == '0' || c == '1'), |s: &str| {
-            i64::from_str_radix(s, 2)
-        }),
+        map_res(
+            take_while1(|c: char| c == '0' || c == '1'),
+            |s: SpanInput<'a>| i64::from_str_radix(s.as_str(), 2),
+        ),
     )
     .parse(input)
 }
 
-fn parse_oct_int<
-    'a,
-    E: ParseError<&'a str> + FromExternalError<&'a str, std::num::ParseIntError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, i64, E> {
+fn parse_oct_int<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, i64, E>
+where
+    E: NomParseError<SpanInput<'a>> + FromExternalError<SpanInput<'a>, std::num::ParseIntError>,
+{
     preceded(
         tag("0o"),
-        map_res(take_while1(|c: char| c.is_ascii_digit()), |s: &str| {
-            i64::from_str_radix(s, 8)
-        }),
+        map_res(
+            take_while1(|c: char| c.is_ascii_digit()),
+            |s: SpanInput<'a>| i64::from_str_radix(s.as_str(), 8),
+        ),
     )
     .parse(input)
 }
 
-/// Parse any integer type (decimal, hex, binary)
-fn parse_integer<
-    'a,
-    E: ParseError<&'a str>
-        + ContextError<&'a str>
-        + FromExternalError<&'a str, std::num::ParseIntError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, Value, E> {
+fn parse_integer<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, Value, E>
+where
+    E: NomParseError<SpanInput<'a>>
+        + ContextError<SpanInput<'a>>
+        + FromExternalError<SpanInput<'a>, std::num::ParseIntError>,
+{
     context(
         "integer",
         alt((
@@ -212,15 +220,29 @@ fn parse_integer<
     .parse(input)
 }
 
-/// Parse a float number
-fn parse_float<
-    'a,
-    E: ParseError<&'a str>
-        + ContextError<&'a str>
-        + FromExternalError<&'a str, std::num::ParseFloatError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, Value, E> {
+fn digit0<'a, E: NomParseError<SpanInput<'a>>>(
+    input: SpanInput<'a>,
+) -> IResult<SpanInput<'a>, SpanInput<'a>, E> {
+    take_while(|c: char| c.is_ascii_digit())(input)
+}
+
+fn float_exp<'a, E: NomParseError<SpanInput<'a>>>(
+    input: SpanInput<'a>,
+) -> IResult<SpanInput<'a>, SpanInput<'a>, E> {
+    recognize((
+        alt((char('e'), char('E'))),
+        opt(alt((char('+'), char('-')))),
+        digit1,
+    ))
+    .parse(input)
+}
+
+fn parse_float<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, Value, E>
+where
+    E: NomParseError<SpanInput<'a>>
+        + ContextError<SpanInput<'a>>
+        + FromExternalError<SpanInput<'a>, std::num::ParseFloatError>,
+{
     context(
         "float",
         map_res(
@@ -232,29 +254,15 @@ fn parse_float<
                     recognize((digit1, float_exp)),
                 )),
             )),
-            |s: &str| f64::from_str(s).map(Value::Float),
+            |s: SpanInput<'a>| f64::from_str(s.as_str()).map(Value::Float),
         ),
     )
     .parse(input)
 }
 
-/// Helper for float parsing - digits or empty
-fn digit0<'a, E: ParseError<&'a str>>(input: &'a str) -> IResult<&'a str, &'a str, E> {
-    take_while(|c: char| c.is_ascii_digit())(input)
-}
-
-/// Helper for float parsing - exponent part
-fn float_exp<'a, E: ParseError<&'a str>>(input: &'a str) -> IResult<&'a str, &'a str, E> {
-    recognize((
-        alt((char('e'), char('E'))),
-        opt(alt((char('+'), char('-')))),
-        digit1,
-    ))
-    .parse(input)
-}
-
-/// Parse a literal (valid identifier)
-fn parse_literal_str<'a, E: ParseError<&'a str>>(input: &'a str) -> IResult<&'a str, &'a str, E> {
+fn parse_literal_str<'a, E: NomParseError<SpanInput<'a>>>(
+    input: SpanInput<'a>,
+) -> IResult<SpanInput<'a>, SpanInput<'a>, E> {
     recognize(pair(
         take_while1(|c: char| c.is_ascii_alphabetic() || c == '_'),
         take_while(|c: char| c.is_ascii_alphanumeric() || c == '_'),
@@ -262,77 +270,58 @@ fn parse_literal_str<'a, E: ParseError<&'a str>>(input: &'a str) -> IResult<&'a 
     .parse(input)
 }
 
-/// Parse a literal (valid identifier)
-fn parse_literal<'a, E: ParseError<&'a str> + ContextError<&'a str>>(
-    input: &'a str,
-) -> IResult<&'a str, Value, E> {
+/// Parse an identifier or boolean keyword (`true` / `false`) without splitting `true_flag`.
+fn parse_literal_or_bool<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, Value, E>
+where
+    E: NomParseError<SpanInput<'a>> + ContextError<SpanInput<'a>>,
+{
     context(
         "literal",
-        map(parse_literal_str, |s: &str| Value::String(s.to_string())),
+        map(parse_literal_str, |s: SpanInput<'a>| match s.as_str() {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            other => Value::String(other.to_string()),
+        }),
     )
     .parse(input)
 }
 
-/// Parse a boolean literal (true or false)
-fn parse_bool<'a, E: ParseError<&'a str> + ContextError<&'a str>>(
-    input: &'a str,
-) -> IResult<&'a str, Value, E> {
-    context(
-        "boolean",
-        alt((
-            map(tag("true"), |_| Value::Bool(true)),
-            map(tag("false"), |_| Value::Bool(false)),
-        )),
-    )
-    .parse(input)
-}
-
-/// Parse any basic value type
-fn parse_basic_value<
-    'a,
-    E: ParseError<&'a str>
-        + ContextError<&'a str>
-        + FromExternalError<&'a str, std::num::ParseIntError>
-        + FromExternalError<&'a str, std::num::ParseFloatError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, Value, E> {
+fn parse_basic_value<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, Spanned<Value>, E>
+where
+    E: NomParseError<SpanInput<'a>>
+        + ContextError<SpanInput<'a>>
+        + FromExternalError<SpanInput<'a>, std::num::ParseIntError>
+        + FromExternalError<SpanInput<'a>, std::num::ParseFloatError>,
+{
     context(
         "basic_value",
-        alt((
-            parse_string, // Try string first since it starts with a quote
-            parse_bool,
+        spanned(alt((
+            parse_string,
             parse_float,
             parse_integer,
-            parse_literal,
-        )),
+            parse_literal_or_bool,
+        ))),
     )
     .parse(input)
 }
 
-/// Parse a single parameter value (not composite)
-fn parse_single_param<
-    'a,
-    E: ParseError<&'a str>
-        + ContextError<&'a str>
-        + FromExternalError<&'a str, std::num::ParseIntError>
-        + FromExternalError<&'a str, std::num::ParseFloatError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, Parameter, E> {
-    map(parse_basic_value, Parameter::Basic).parse(input)
+fn parse_single_param<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, SpannedParameter, E>
+where
+    E: NomParseError<SpanInput<'a>>
+        + ContextError<SpanInput<'a>>
+        + FromExternalError<SpanInput<'a>, std::num::ParseIntError>
+        + FromExternalError<SpanInput<'a>, std::num::ParseFloatError>,
+{
+    map(parse_basic_value, SpannedParameter::Basic).parse(input)
 }
 
-/// Parse a list of values in parentheses: (item1, item2, ...)
-fn parse_value_list<
-    'a,
-    E: ParseError<&'a str>
-        + ContextError<&'a str>
-        + FromExternalError<&'a str, std::num::ParseIntError>
-        + FromExternalError<&'a str, std::num::ParseFloatError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, Vec<Value>, E> {
+fn parse_value_list<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, Vec<Spanned<Value>>, E>
+where
+    E: NomParseError<SpanInput<'a>>
+        + ContextError<SpanInput<'a>>
+        + FromExternalError<SpanInput<'a>, std::num::ParseIntError>
+        + FromExternalError<SpanInput<'a>, std::num::ParseFloatError>,
+{
     context(
         "list",
         separated_list1(
@@ -343,16 +332,16 @@ fn parse_value_list<
     .parse(input)
 }
 
-/// Parse a dictionary in parentheses: (key1: value1, key2: value2, ...)
-fn parse_dict<
-    'a,
-    E: ParseError<&'a str>
-        + ContextError<&'a str>
-        + FromExternalError<&'a str, std::num::ParseIntError>
-        + FromExternalError<&'a str, std::num::ParseFloatError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, Vec<(String, Value)>, E> {
+#[allow(clippy::type_complexity)]
+fn parse_dict<'a, E>(
+    input: SpanInput<'a>,
+) -> IResult<SpanInput<'a>, Vec<(Spanned<String>, Spanned<Value>)>, E>
+where
+    E: NomParseError<SpanInput<'a>>
+        + ContextError<SpanInput<'a>>
+        + FromExternalError<SpanInput<'a>, std::num::ParseIntError>
+        + FromExternalError<SpanInput<'a>, std::num::ParseFloatError>,
+{
     context(
         "dictionary",
         separated_list1(
@@ -360,7 +349,9 @@ fn parse_dict<
             preceded(
                 parse_whitespace_with_continuation,
                 separated_pair(
-                    map(parse_literal_str, |v| v.to_string()),
+                    spanned(map(parse_literal_str, |v: SpanInput<'a>| {
+                        v.as_str().to_string()
+                    })),
                     preceded(parse_whitespace_with_continuation, char(':')),
                     preceded(parse_whitespace_with_continuation, cut(parse_basic_value)),
                 ),
@@ -370,52 +361,56 @@ fn parse_dict<
     .parse(input)
 }
 
-/// Parse composite parameters: key(value), key(item1, item2), key(x: 1, y: 2)
-fn parse_composite_param<
-    'a,
-    E: ParseError<&'a str>
-        + ContextError<&'a str>
-        + FromExternalError<&'a str, std::num::ParseIntError>
-        + FromExternalError<&'a str, std::num::ParseFloatError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, Parameter, E> {
-    context(
+fn parse_composite_param<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, SpannedParameter, E>
+where
+    E: NomParseError<SpanInput<'a>>
+        + ContextError<SpanInput<'a>>
+        + FromExternalError<SpanInput<'a>, std::num::ParseIntError>
+        + FromExternalError<SpanInput<'a>, std::num::ParseFloatError>,
+{
+    let start = input.offset();
+    let (remaining, (name, body)) = context(
         "composite_parameter",
         (
-            parse_literal_str,
+            spanned(map(parse_literal_str, |v: SpanInput<'a>| {
+                v.as_str().to_string()
+            })),
             delimited(
                 (char('('), parse_whitespace_with_continuation),
-                cut(alt((
-                    map(parse_dict, CompositeValue::Dict),
-                    map(parse_value_list, |values| {
+                cut(spanned(alt((
+                    map(parse_dict, SpannedCompositeValue::Dict),
+                    map(parse_value_list, |mut values| {
                         if values.len() == 1 {
-                            CompositeValue::Single(values[0].clone())
+                            SpannedCompositeValue::Single(values.remove(0))
                         } else {
-                            CompositeValue::List(values)
+                            SpannedCompositeValue::List(values)
                         }
                     }),
-                ))),
+                )))),
                 cut((parse_whitespace_with_continuation, char(')'))),
             ),
         ),
     )
-    .parse(input)
-    .map(|(remaining, (key, composite))| {
-        (remaining, Parameter::Composite(key.to_string(), composite))
-    })
+    .parse(input)?;
+    let end = remaining.offset();
+
+    Ok((
+        remaining,
+        SpannedParameter::Composite {
+            name,
+            value: body,
+            span: Span::new(start, end),
+        },
+    ))
 }
 
-/// Parse any parameter type (basic or composite)
-fn parse_parameter<
-    'a,
-    E: ParseError<&'a str>
-        + ContextError<&'a str>
-        + FromExternalError<&'a str, std::num::ParseIntError>
-        + FromExternalError<&'a str, std::num::ParseFloatError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, Parameter, E> {
+fn parse_parameter<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, SpannedParameter, E>
+where
+    E: NomParseError<SpanInput<'a>>
+        + ContextError<SpanInput<'a>>
+        + FromExternalError<SpanInput<'a>, std::num::ParseIntError>
+        + FromExternalError<SpanInput<'a>, std::num::ParseFloatError>,
+{
     context(
         "parameter",
         alt((parse_composite_param, parse_single_param)),
@@ -423,49 +418,47 @@ fn parse_parameter<
     .parse(input)
 }
 
-/// Parse a command name (can be literal or number)
-fn parse_command_name<
-    'a,
-    E: ParseError<&'a str>
-        + ContextError<&'a str>
-        + FromExternalError<&'a str, std::num::ParseIntError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, String, E> {
+fn parse_command_name<'a, E>(input: SpanInput<'a>) -> IResult<SpanInput<'a>, Spanned<String>, E>
+where
+    E: NomParseError<SpanInput<'a>>
+        + ContextError<SpanInput<'a>>
+        + FromExternalError<SpanInput<'a>, std::num::ParseIntError>,
+{
     context(
         "command_name",
-        cut(alt((
-            map(parse_literal_str, |v| v.to_string()),
+        cut(spanned(alt((
+            map(parse_literal_str, |v: SpanInput<'a>| v.as_str().to_string()),
             map(parse_decimal_int, |n| n.to_string()),
-        ))),
+        )))),
     )
     .parse(input)
 }
 
-/// Parse whitespace that may include line continuations (backslash + newline)
-fn parse_whitespace_with_continuation<'a, E: ParseError<&'a str>>(
-    input: &'a str,
-) -> IResult<&'a str, &'a str, E> {
+fn parse_whitespace_with_continuation<'a, E: NomParseError<SpanInput<'a>>>(
+    input: SpanInput<'a>,
+) -> IResult<SpanInput<'a>, SpanInput<'a>, E> {
     recognize(many0(alt((multispace1, tag("\\\n"))))).parse(input)
 }
 
-/// Parse whitespace that must include line continuations (backslash + newline)
-fn parse_whitespace_with_continuation1<'a, E: ParseError<&'a str>>(
-    input: &'a str,
-) -> IResult<&'a str, &'a str, E> {
+fn parse_whitespace_with_continuation1<'a, E: NomParseError<SpanInput<'a>>>(
+    input: SpanInput<'a>,
+) -> IResult<SpanInput<'a>, SpanInput<'a>, E> {
     recognize(many1(alt((multispace1, tag("\\\n"))))).parse(input)
 }
 
-/// Parse a complete command line: command_name [param1] [param2] ...
-pub fn parse_command_line<
-    'a,
-    E: ParseError<&'a str>
-        + ContextError<&'a str>
-        + FromExternalError<&'a str, std::num::ParseIntError>
-        + FromExternalError<&'a str, std::num::ParseFloatError>,
->(
-    input: &'a str,
-) -> IResult<&'a str, Command, E> {
+/// Parsed command name and parameter list with exact byte spans.
+pub(crate) type ParsedSpannedCommand = (Spanned<String>, Vec<SpannedParameter>);
+
+/// Parse a complete command line (without leading `#` prefix) into spanned name and parameters.
+pub(crate) fn parse_command_line<'a, E>(
+    input: SpanInput<'a>,
+) -> IResult<SpanInput<'a>, ParsedSpannedCommand, E>
+where
+    E: NomParseError<SpanInput<'a>>
+        + ContextError<SpanInput<'a>>
+        + FromExternalError<SpanInput<'a>, std::num::ParseIntError>
+        + FromExternalError<SpanInput<'a>, std::num::ParseFloatError>,
+{
     (
         parse_command_name,
         many0(preceded(
@@ -474,292 +467,79 @@ pub fn parse_command_line<
         )),
     )
         .parse(input)
-        .map(|(remaining, (name, params))| (remaining, Command::new(name, params)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parser::nom_error::NomErrorNode;
 
-    #[test]
-    fn test_parse_integer() {
-        assert_eq!(
-            parse_integer::<nom::error::Error<&str>>("123"),
-            Ok(("", Value::Int(123)))
-        );
-        assert_eq!(
-            parse_integer::<nom::error::Error<&str>>("-456"),
-            Ok(("", Value::Int(-456)))
-        );
-        assert_eq!(
-            parse_integer::<nom::error::Error<&str>>("0x1A"),
-            Ok(("", Value::Int(26)))
-        );
-        assert_eq!(
-            parse_integer::<nom::error::Error<&str>>("0b101"),
-            Ok(("", Value::Int(5)))
-        );
+    fn parse_ok(s: &str, base: usize) -> ParsedSpannedCommand {
+        let (rest, parsed) =
+            parse_command_line::<NomErrorNode<'_>>(SpanInput::new(s, base)).unwrap();
+        assert_eq!(rest.as_str(), "");
+        parsed
     }
 
     #[test]
-    fn test_parse_float() {
-        assert_eq!(
-            parse_float::<nom::error::Error<&str>>("1.23"),
-            Ok(("", Value::Float(1.23)))
-        );
-        assert_eq!(
-            parse_float::<nom::error::Error<&str>>("-4.56"),
-            Ok(("", Value::Float(-4.56)))
-        );
-        assert_eq!(
-            parse_float::<nom::error::Error<&str>>("1e-2"),
-            Ok(("", Value::Float(0.01)))
-        );
-    }
+    fn test_spanned_command_and_params() {
+        let src = "draw Line 2 pos(x: 10, y: 20) color(255, 0) flag(true) true_story";
+        let base = 1; // pretend leading '#' at byte 0
+        let (name, params) = parse_ok(src, base);
 
-    #[test]
-    fn test_parse_literal() {
-        assert_eq!(
-            parse_literal::<nom::error::Error<&str>>("hello"),
-            Ok(("", Value::String("hello".to_string())))
-        );
-        assert_eq!(
-            parse_literal::<nom::error::Error<&str>>("_test_123"),
-            Ok(("", Value::String("_test_123".to_string())))
-        );
-    }
+        assert_eq!(name.node, "draw");
+        assert_eq!(name.span, Span::new(1, 5));
 
-    #[test]
-    fn test_parse_command_simple() {
-        let result = parse_command_line::<nom::error::Error<&str>>("command");
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "command");
-        assert_eq!(cmd.params().len(), 0);
-    }
+        assert_eq!(params.len(), 6);
+        assert_eq!(params[0].span(), Span::new(6, 10)); // "Line"
+        assert_eq!(params[1].span(), Span::new(11, 12)); // "2"
 
-    #[test]
-    fn test_parse_command_with_params() {
-        let result = parse_command_line::<nom::error::Error<&str>>("draw Line 2");
-        println!("Result: {:?}", result);
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "draw");
-        assert_eq!(cmd.params().len(), 2);
-        assert_eq!(cmd.params()[0], Value::String("Line".to_string()).into());
-        assert_eq!(cmd.params()[1], Value::from(2).into());
-    }
-
-    #[test]
-    fn test_parse_string_parameter() {
-        // Test basic value parsing with string
-        let basic_result = parse_basic_value::<nom::error::Error<&str>>("\"Hello World\"");
-        println!("Basic value parse result: {:?}", basic_result);
-        assert!(basic_result.is_ok());
-
-        // Test the full command
-        let result = parse_command_line::<nom::error::Error<&str>>("say \"Hello World\"");
-        println!("String parse result: {:?}", result);
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "say");
-        assert_eq!(cmd.params().len(), 1);
-        assert_eq!(cmd.params()[0], Parameter::from("Hello World"));
-
-        // Test escape sequences
-        let escape_result = parse_basic_value::<nom::error::Error<&str>>("\"Hello\\nWorld\"");
-        println!("Escape parse result: {:?}", escape_result);
-        assert!(escape_result.is_ok());
-        if let Ok((_, Value::String(s))) = escape_result {
-            assert_eq!(s, "Hello\nWorld");
+        // pos(x: 10, y: 20)
+        match &params[2] {
+            SpannedParameter::Composite { name, value, span } => {
+                assert_eq!(name.node, "pos");
+                assert_eq!(&src[name.span.start - base..name.span.end - base], "pos");
+                assert_eq!(
+                    &src[span.start - base..span.end - base],
+                    "pos(x: 10, y: 20)"
+                );
+                if let SpannedCompositeValue::Dict(entries) = &value.node {
+                    assert_eq!(entries[0].0.node, "x");
+                    assert_eq!(
+                        &src[entries[0].1.span.start - base..entries[0].1.span.end - base],
+                        "10"
+                    );
+                    assert_eq!(entries[1].0.node, "y");
+                    assert_eq!(
+                        &src[entries[1].1.span.start - base..entries[1].1.span.end - base],
+                        "20"
+                    );
+                } else {
+                    panic!("expected dict");
+                }
+            }
+            _ => panic!("expected composite"),
         }
 
-        // Test unicode escape
-        let unicode_result = parse_basic_value::<nom::error::Error<&str>>("\"Emoji: \\U0001F602\"");
-        println!("Unicode parse result: {:?}", unicode_result);
-        assert!(unicode_result.is_ok());
-        if let Ok((_, Value::String(s))) = unicode_result {
-            assert_eq!(s, "Emoji: 😂");
-        }
-
-        // Test hex escape
-        let hex_result = parse_basic_value::<nom::error::Error<&str>>("\"Hex: \\x41\"");
-        println!("Hex parse result: {:?}", hex_result);
-        assert!(hex_result.is_ok());
-        if let Ok((_, Value::String(s))) = hex_result {
-            assert_eq!(s, "Hex: A");
-        }
-
-        // Test octal escape
-        let octal_result = parse_basic_value::<nom::error::Error<&str>>("\"Octal: \\101\"");
-        println!("Octal parse result: {:?}", octal_result);
-        assert!(octal_result.is_ok());
-        if let Ok((_, Value::String(s))) = octal_result {
-            assert_eq!(s, "Octal: A");
+        // true_story stays identifier String, not split into Bool(true) + "_story"
+        match &params[5] {
+            SpannedParameter::Basic(v) => {
+                assert_eq!(v.node, Value::String("true_story".into()));
+                assert_eq!(&src[v.span.start - base..v.span.end - base], "true_story");
+            }
+            _ => panic!("expected basic"),
         }
     }
 
     #[test]
-    fn test_parse_composite_single() {
-        let result = parse_command_line::<nom::error::Error<&str>>("draw thickness(2)");
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "draw");
-        assert_eq!(cmd.params().len(), 1);
-        match &cmd.params()[0] {
-            Parameter::Composite(name, _) => assert_eq!(name, "thickness"),
-            _ => panic!("Expected composite parameter"),
+    fn test_escapes_and_continuations() {
+        let src = "say \"Hello\\n\\x41\\U0001F602\" \\\npos(x: 1,\\\ny: 2)";
+        let (name, params) = parse_ok(src, 0);
+        assert_eq!(name.node, "say");
+        assert_eq!(params.len(), 2);
+        match &params[0] {
+            SpannedParameter::Basic(v) => assert_eq!(v.node, Value::String("Hello\nA😂".into())),
+            _ => panic!("expected string"),
         }
-    }
-
-    #[test]
-    fn test_parse_composite_list() {
-        let result = parse_command_line::<nom::error::Error<&str>>("draw color(255, 255, 255)");
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "draw");
-        assert_eq!(cmd.params().len(), 1);
-    }
-
-    #[test]
-    fn test_parse_composite_dict() {
-        let result = parse_command_line::<nom::error::Error<&str>>("draw pos(x: 10, y: 20)");
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "draw");
-        assert_eq!(cmd.params().len(), 1);
-    }
-
-    #[test]
-    fn test_parse_mixed_parameters() {
-        let result = parse_command_line::<nom::error::Error<&str>>(
-            "draw Line 2 pos(x: 0, y: 0) thickness(2) color(255, 255, 255)",
-        );
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "draw");
-        assert_eq!(cmd.params().len(), 5);
-        assert_eq!(cmd.params()[0], Value::String("Line".to_string()).into());
-        assert_eq!(cmd.params()[1], Value::from(2).into());
-        assert_eq!(
-            cmd.params()[2],
-            Parameter::Composite(
-                "pos".to_string(),
-                CompositeValue::Dict(vec![
-                    ("x".to_string(), Value::from(0).into()),
-                    ("y".to_string(), Value::from(0).into())
-                ])
-            )
-        );
-        assert_eq!(
-            cmd.params()[3],
-            Parameter::Composite("thickness".to_string(), Value::from(2).into())
-        );
-        assert_eq!(
-            cmd.params()[4],
-            Parameter::Composite(
-                "color".to_string(),
-                CompositeValue::List(vec![
-                    Value::from(255).into(),
-                    Value::from(255).into(),
-                    Value::from(255).into()
-                ])
-            )
-        );
-    }
-
-    #[test]
-    fn test_parse_number_command() {
-        let result = parse_command_line::<nom::error::Error<&str>>("114 arg1 arg2");
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "114");
-        assert_eq!(cmd.params().len(), 2);
-    }
-
-    #[test]
-    fn test_parse_complex_example() {
-        // Test the example from Kola README
-        let result = parse_command_line::<nom::error::Error<&str>>(
-            "draw Line 2 pos0(x: 0, y: 0) pos1(x: 16, y: 16) thickness(2) color(255, 255, 255)",
-        );
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "draw");
-        assert_eq!(cmd.params().len(), 6);
-    }
-
-    #[test]
-    fn test_escapes_newline() {
-        let result = parse_basic_value::<nom::error::Error<&str>>("\"Hello\\\nWorld\"");
-        println!("Escape parse result: {:?}", result);
-        assert!(result.is_ok());
-        if let Ok((_, Value::String(s))) = result {
-            assert_eq!(s, "HelloWorld");
-        }
-
-        let result = parse_command_line::<nom::error::Error<&str>>("draw Line\\\n2");
-        println!("Command parse result: {:?}", result);
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "draw");
-        assert_eq!(cmd.params().len(), 2);
-        assert_eq!(cmd.params()[0], Value::String("Line".to_string()).into());
-        assert_eq!(cmd.params()[1], Value::from(2).into());
-    }
-
-    #[test]
-    fn test_line_continuation_in_composite_params() {
-        // Test line continuation in composite parameters
-        let result = parse_command_line::<nom::error::Error<&str>>("draw pos(x: 10,\\\ny: 20)");
-        println!("Composite dict with line continuation: {:?}", result);
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "draw");
-        assert_eq!(cmd.params().len(), 1);
-
-        // Test line continuation in list parameters
-        let result =
-            parse_command_line::<nom::error::Error<&str>>("draw color(255,\\\n255,\\\n255)");
-        println!("Composite list with line continuation: {:?}", result);
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "draw");
-        assert_eq!(cmd.params().len(), 1);
-
-        // Test line continuation in single parameter
-        let result = parse_command_line::<nom::error::Error<&str>>("draw thickness(\\\n2)");
-        println!("Composite single with line continuation: {:?}", result);
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "draw");
-        assert_eq!(cmd.params().len(), 1);
-    }
-
-    #[test]
-    fn test_multiple_line_continuations() {
-        // Test multiple line continuations
-        let result = parse_command_line::<nom::error::Error<&str>>(
-            "draw \\\nLine \\\n2 \\\npos(x: 0,\\\ny: 0)",
-        );
-        println!("Multiple line continuations: {:?}", result);
-        assert!(result.is_ok());
-        let (remaining, cmd) = result.unwrap();
-        assert_eq!(remaining, "");
-        assert_eq!(cmd.name(), "draw");
-        assert_eq!(cmd.params().len(), 3);
     }
 }

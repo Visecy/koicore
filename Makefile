@@ -51,6 +51,7 @@ coverage:
 
 .PHONY: publish
 publish:
+	cargo publish --manifest-path crates/koiast/Cargo.toml || echo "Failed to publish koiast crate, continuing..."
 	cargo publish || echo "Failed to publish root crate, continuing..."
 	cargo publish --manifest-path crates/koicore_ffi/Cargo.toml || echo "Failed to publish koicore_ffi crate, continuing..."
 

@@ -2000,6 +2000,17 @@ int32_t KoiParserError_GetTracebackPosition(const struct KoiParserError *_this,
                                             uintptr_t *column);
 
 /**
+ * Gets the exact byte span `[start, end)` of the parse error.
+ *
+ * # Safety
+ *
+ * `_this` must be NULL or point to a valid `KoiParserError`.
+ */
+int32_t KoiParserError_GetSpan(const struct KoiParserError *_this,
+                               uintptr_t *start,
+                               uintptr_t *end);
+
+/**
  * Creates a new input source from a custom VTable implementation
  *
  * This function allows creating custom input sources by providing function pointers

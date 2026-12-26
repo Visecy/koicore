@@ -390,6 +390,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "koiast"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "koicli"
 version = "0.1.0"
 dependencies = [
@@ -401,10 +409,11 @@ dependencies = [
 
 [[package]]
 name = "koicore"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "criterion",
  "encoding_rs",
+ "koiast",
  "nom",
  "serde",
  "serde_json",
@@ -412,7 +421,7 @@ dependencies = [
 
 [[package]]
 name = "koicore_ffi"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "cbindgen",
  "encoding_rs",

@@ -28,7 +28,7 @@ pub extern "C" fn KoiParserError_Del(_this: *mut KoiParserError) {
         return;
     }
     unsafe {
-        drop(Box::from_raw(_this));
+        drop(Box::from_raw(_this as *mut koicore::parser::ParseError));
     }
 }
 
@@ -65,17 +65,17 @@ pub extern "C" fn KoiParserError_Format(
     let formatted = format!("{}", parser_error);
     let formatted_bytes = formatted.as_bytes();
     let formatted_len = formatted_bytes.len();
-    
+
     let required_size = formatted_len + 1;
-    
+
     if buffer.is_null() || buffer_size < required_size {
         return required_size;
     }
-    
+
     let buffer_slice = unsafe { slice::from_raw_parts_mut(buffer as *mut u8, buffer_size) };
     buffer_slice[..formatted_len].copy_from_slice(formatted_bytes);
     buffer_slice[formatted_len] = 0;
-    
+
     required_size
 }
 
@@ -129,7 +129,11 @@ pub extern "C" fn KoiParserError_FormatLen(_this: *const KoiParserError) -> usiz
 /// The `_this` pointer must be either NULL or point to a valid KoiParserError.
 /// If `buffer` is not NULL, it must point to a valid memory region of at least `buffer_size` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn KoiParserError_GetMessage(_this: *const KoiParserError, buffer: *mut c_char, buffer_size: usize) -> usize {
+pub extern "C" fn KoiParserError_GetMessage(
+    _this: *const KoiParserError,
+    buffer: *mut c_char,
+    buffer_size: usize,
+) -> usize {
     if _this.is_null() {
         return 0;
     }
@@ -137,17 +141,17 @@ pub extern "C" fn KoiParserError_GetMessage(_this: *const KoiParserError, buffer
     let message = parser_error.message();
     let value_bytes = message.as_bytes();
     let value_len = value_bytes.len();
-    
+
     let required_size = value_len + 1;
-    
+
     if buffer.is_null() || buffer_size < required_size {
         return required_size;
     }
-    
+
     let buffer_slice = unsafe { slice::from_raw_parts_mut(buffer as *mut u8, buffer_size) };
     buffer_slice[..value_len].copy_from_slice(value_bytes);
     buffer_slice[value_len] = 0;
-    
+
     required_size
 }
 
@@ -176,7 +180,7 @@ pub extern "C" fn KoiParserError_GetMessageLen(_this: *const KoiParserError) -> 
     let message = parser_error.message();
     let value_bytes = message.as_bytes();
     let value_len = value_bytes.len();
-    
+
     value_len + 1
 }
 
@@ -222,4 +226,31 @@ pub extern "C" fn KoiParserError_GetTracebackPosition(
     } else {
         -1
     }
+}
+
+/// Gets the exact byte span `[start, end)` of the parse error.
+///
+/// # Safety
+///
+/// `_this` must be NULL or point to a valid `KoiParserError`.
+#[unsafe(no_mangle)]
+pub extern "C" fn KoiParserError_GetSpan(
+    _this: *const KoiParserError,
+    start: *mut usize,
+    end: *mut usize,
+) -> i32 {
+    if _this.is_null() {
+        return -1;
+    }
+    let parser_error = unsafe { &*(_this as *const koicore::parser::ParseError) };
+    let span = parser_error.span();
+    unsafe {
+        if !start.is_null() {
+            *start = span.start;
+        }
+        if !end.is_null() {
+            *end = span.end;
+        }
+    }
+    0
 }

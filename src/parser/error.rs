@@ -1,501 +1,309 @@
-//! Error types for KoiLang parsing
-//!
-//! This module defines the error types used throughout the parsing process.
-//! It provides a comprehensive error handling system that includes:
-//!
-//! - Error classification through the `ErrorInfo` enum
-//! - Source location tracking via `ParserLineSource`
-//! - Detailed traceback information with `TracebackEntry`
-//! - User-friendly error display with the `Display` implementation
-//!
-//! The main error type is `ParseError`, which combines semantic error information
-//! with optional traceback and source location data. This allows for precise
-//! error reporting that includes file names, line numbers, column positions,
-//! and visual indicators of where in the source code the error occurred.
+//! User-facing, flat parse error structures backed by [`koiast::Diagnostic`].
 
+use koiast::{Diagnostic, DiagnosticLabel, LineIndex, SourceLocation, Span};
 use std::fmt;
 use std::io;
 
-use crate::parser::NomErrorNode;
-use crate::parser::traceback::{LineIndex, TracebackEntry};
-
-/// Result type for parsing operations
+/// Result type for parsing operations (boxed to keep `Result` small on the stack).
 pub type ParseResult<T> = Result<T, Box<ParseError>>;
 
-/// Semantic error information without positional data
-///
-/// This enum represents the different types of errors that can occur during parsing,
-/// without any information about where in the input the error occurred.
-/// Position information is handled separately in the ParseError struct.
+/// Semantic category of a [`ParseError`].
 #[derive(Debug)]
-pub enum ErrorInfo {
-    /// Syntax error in the input
-    ///
-    /// Used when the input doesn't conform to the expected syntax rules.
-    SyntaxError {
-        /// Error message describing the syntax issue
-        message: String,
-    },
-
-    /// Unexpected input
-    ///
-    /// Used when the parser encounters input that doesn't match the expected pattern.
-    UnexpectedInput {
-        /// Remaining unparsed input that caused the error
-        remaining: String,
-    },
-
-    /// Unexpected end of input
-    ///
-    /// Used when the parser reaches the end of input before finding the expected token or structure.
-    UnexpectedEof {
-        /// Description of what was expected when EOF was encountered
-        expected: String,
-    },
-
-    /// IO error (for file-based parsing)
-    ///
-    /// Used when file operations or other IO operations fail during parsing.
-    IoError {
-        /// The underlying IO error that occurred
-        error: io::Error,
-    },
+pub enum ParseErrorKind {
+    /// Command prefix (`#`) with nothing following it.
+    EmptyCommand,
+    /// Invalid command name after `#`.
+    InvalidCommandName,
+    /// Unexpected token encountered while parsing a command or parameter.
+    UnexpectedToken,
+    /// Unterminated string literal (missing closing `"`).
+    UnterminatedString,
+    /// Invalid escape sequence inside a string literal.
+    InvalidEscape,
+    /// Invalid integer or floating-point literal (preserves underlying parse error).
+    InvalidNumber(String),
+    /// Unexpected end of line or input while more tokens were expected.
+    UnexpectedEof,
+    /// Underlying I/O failure while reading from the input source.
+    Io(io::Error),
 }
 
-/// Information about the source of a parsed line
-///
-/// This struct contains metadata about where a line of code originated from,
-/// including the file path, line number, and the actual text content.
-/// This information is used for error reporting and debugging.
-#[derive(Debug, Clone)]
-pub struct ParserLineSource {
-    /// Source file path
-    ///
-    /// The path to the file where the line originated from.
-    /// This could be a file path, URL, or any other identifier for the source.
-    pub filename: String,
+impl ParseErrorKind {
+    /// Short machine-readable kind identifier (useful for FFI / Python bindings).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::EmptyCommand => "empty_command",
+            Self::InvalidCommandName => "invalid_command_name",
+            Self::UnexpectedToken => "unexpected_token",
+            Self::UnterminatedString => "unterminated_string",
+            Self::InvalidEscape => "invalid_escape",
+            Self::InvalidNumber(_) => "invalid_number",
+            Self::UnexpectedEof => "unexpected_eof",
+            Self::Io(_) => "io",
+        }
+    }
 
-    /// Line number in the source file
-    ///
-    /// The line number where the error occurred, starting from 1.
-    pub lineno: usize,
-
-    /// The input line content
-    ///
-    /// The actual text content of the line where the error occurred.
-    /// This is used to display the problematic code in error messages.
-    pub text: String,
+    /// Diagnostic display title.
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::EmptyCommand
+            | Self::InvalidCommandName
+            | Self::UnterminatedString
+            | Self::InvalidEscape
+            | Self::InvalidNumber(_) => "SyntaxError",
+            Self::UnexpectedToken => "UnexpectedTokenError",
+            Self::UnexpectedEof => "UnexpectedEofError",
+            Self::Io(_) => "IOError",
+        }
+    }
 }
 
-/// Combined error type containing both semantic error information and traceback
+/// Structured, human-friendly parsing error with exact [`SourceLocation`] and snippet.
 #[derive(Debug)]
 pub struct ParseError {
-    /// The semantic error information
-    pub error_info: ErrorInfo,
-    /// Optional traceback information showing the parsing context
-    pub traceback: Option<TracebackEntry>,
-    /// Optional source information including filename, line number, and text content
-    pub source: Option<ParserLineSource>,
+    /// Error category.
+    pub kind: ParseErrorKind,
+    /// Exact source location (filename, byte span, 1-based start/end line & char column).
+    pub location: SourceLocation,
+    /// Raw logical line snippet containing the error, if available.
+    pub snippet: Option<String>,
+    /// Document byte offset where `snippet` starts.
+    pub snippet_base_offset: usize,
+    /// 1-based physical line number where `snippet` starts.
+    pub snippet_start_line: usize,
+    /// Expected tokens or syntax elements at the failure point.
+    pub expected: Vec<String>,
+    /// Actual offending token encountered, if any.
+    pub found: Option<String>,
+    /// Human-readable parsing context notes (outermost to innermost).
+    pub context: Vec<String>,
 }
 
 impl ParseError {
-    /// Create a new syntax error
-    ///
-    /// This error is used when there's a syntax issue in the input without additional context.
-    ///
-    /// # Arguments
-    /// * `message` - Error message describing the syntax issue
-    ///
-    /// # Returns
-    /// A boxed ParseError with syntax error information
-    pub fn syntax(message: String) -> Box<Self> {
-        Box::new(ParseError {
-            error_info: ErrorInfo::SyntaxError { message },
-            traceback: None,
-            source: None,
+    /// Create an [`ParseErrorKind::EmptyCommand`] error.
+    pub fn empty_command(
+        filename: &str,
+        snippet: &str,
+        base_line: usize,
+        base_offset: usize,
+        span: Span,
+    ) -> Box<Self> {
+        let index = LineIndex::new(snippet);
+        let location = index.location(filename, snippet, base_line, base_offset, span);
+        Box::new(Self {
+            kind: ParseErrorKind::EmptyCommand,
+            location,
+            snippet: Some(snippet.to_string()),
+            snippet_base_offset: base_offset,
+            snippet_start_line: base_line,
+            expected: vec!["command name".into()],
+            found: None,
+            context: Vec::new(),
         })
     }
 
-    /// Create a new syntax error with context
-    ///
-    /// This error is used when there's a syntax issue and additional context is available.
-    ///
-    /// # Arguments
-    /// * `message` - Error message describing the syntax issue
-    /// * `line` - The line number where the error occurred
-    /// * `column` - The column number where the error occurred
-    /// * `context` - Additional context information about the error
-    ///
-    /// # Returns
-    /// A boxed ParseError with syntax error information and traceback context
-    pub fn syntax_with_context(
-        message: String,
-        line: usize,
-        column: usize,
-        context: String,
-    ) -> Box<Self> {
-        Box::new(ParseError {
-            error_info: ErrorInfo::SyntaxError { message },
-            traceback: Some(TracebackEntry::new(line, (column, column + 1), context)),
-            source: None,
-        })
-    }
-    /// Create a new unexpected input error
-    ///
-    /// This error is used when the parser encounters input that doesn't match the expected pattern.
-    ///
-    /// # Arguments
-    /// * `remaining` - The remaining unparsed input that caused the error
-    /// * `line` - The line number where the error occurred
-    /// * `column_offset` - The column offset from the beginning of the line
-    /// * `input` - The complete input string for calculating the column position
-    ///
-    /// # Returns
-    /// A boxed ParseError with unexpected input information and traceback
-    pub fn unexpected_input(
+    /// Create an [`ParseErrorKind::UnexpectedToken`] error for unconsumed trailing input.
+    pub fn unexpected_trailing(
+        filename: &str,
+        snippet: &str,
+        base_line: usize,
+        base_offset: usize,
+        span: Span,
         remaining: String,
+    ) -> Box<Self> {
+        let index = LineIndex::new(snippet);
+        let location = index.location(filename, snippet, base_line, base_offset, span);
+        Box::new(Self {
+            kind: ParseErrorKind::UnexpectedToken,
+            location,
+            snippet: Some(snippet.to_string()),
+            snippet_base_offset: base_offset,
+            snippet_start_line: base_line,
+            expected: vec!["end of command".into()],
+            found: Some(remaining),
+            context: Vec::new(),
+        })
+    }
+
+    /// Create an [`ParseErrorKind::UnexpectedEof`] error.
+    pub fn unexpected_eof(
+        filename: &str,
+        snippet: &str,
+        base_line: usize,
+        base_offset: usize,
+        span: Span,
+        expected: impl Into<String>,
+    ) -> Box<Self> {
+        let index = LineIndex::new(snippet);
+        let location = index.location(filename, snippet, base_line, base_offset, span);
+        Box::new(Self {
+            kind: ParseErrorKind::UnexpectedEof,
+            location,
+            snippet: Some(snippet.to_string()),
+            snippet_base_offset: base_offset,
+            snippet_start_line: base_line,
+            expected: vec![expected.into()],
+            found: None,
+            context: Vec::new(),
+        })
+    }
+
+    /// Create an [`ParseErrorKind::Io`] error.
+    pub fn io(
+        error: io::Error,
+        filename: impl Into<String>,
         line: usize,
-        column_offset: usize,
-        input: String,
+        offset: usize,
     ) -> Box<Self> {
-        let line_index = LineIndex::new(&input);
-        // Find the offset of remaining in input manually since they might be different allocations
-        let offset = input.len().saturating_sub(remaining.len());
-        let (rel_line, rel_column) = line_index.get_location_at(offset);
-
-        Box::new(ParseError {
-            traceback: Some(TracebackEntry::new(
-                line + rel_line - 1,
-                (
-                    rel_column + if rel_line == 1 { column_offset } else { 0 },
-                    rel_column + remaining.len() + if rel_line == 1 { column_offset } else { 0 },
-                ),
-                "".to_string(),
-            )),
-            error_info: ErrorInfo::UnexpectedInput { remaining },
-            source: None,
+        Box::new(Self {
+            kind: ParseErrorKind::Io(error),
+            location: SourceLocation::point(filename, offset, line, 1),
+            snippet: None,
+            snippet_base_offset: offset,
+            snippet_start_line: line,
+            expected: Vec::new(),
+            found: None,
+            context: Vec::new(),
         })
     }
 
-    /// Create a new unexpected EOF error
-    ///
-    /// This error is used when the parser reaches the end of input before finding the expected token or structure.
-    ///
-    /// # Arguments
-    /// * `expected` - Description of what was expected when EOF was encountered
-    /// * `line` - The line number where the error occurred
-    /// * `column_offset` - The column offset from the beginning of the line
-    ///
-    /// # Returns
-    /// A boxed ParseError with unexpected EOF information and traceback
-    pub fn unexpected_eof(expected: String, line: usize, column_offset: usize) -> Box<Self> {
-        Box::new(ParseError {
-            error_info: ErrorInfo::UnexpectedEof { expected },
-            traceback: Some(TracebackEntry::new(
-                line,
-                (column_offset, column_offset),
-                "".to_string(),
-            )),
-            source: None,
-        })
+    /// Exact byte span of this error.
+    #[inline]
+    pub const fn span(&self) -> Span {
+        self.location.span
     }
 
-    /// Create a new IO error from an io::Error
-    ///
-    /// This error is used when file operations or other IO operations fail during parsing.
-    ///
-    /// # Arguments
-    /// * `error` - The underlying IO error that occurred
-    ///
-    /// # Returns
-    /// A boxed ParseError with IO error information
-    pub fn io(error: io::Error) -> Box<Self> {
-        Box::new(ParseError {
-            error_info: ErrorInfo::IoError { error },
-            traceback: None,
-            source: None,
-        })
+    /// Borrow the full [`SourceLocation`].
+    #[inline]
+    pub fn location(&self) -> &SourceLocation {
+        &self.location
     }
 
-    /// Create a syntax error from nom error
-    ///
-    /// # Arguments
-    /// * `message` - Custom error message describing the syntax issue
-    /// * `original_input` - The complete input that was being parsed
-    /// * `lineno` - The line number where the error occurred
-    /// * `column` - The column number where the error occurred
-    /// * `nom_error` - The nom error node containing detailed parsing information
-    ///
-    /// # Returns
-    /// A boxed ParseError with syntax error information and traceback
-    pub(super) fn from_nom_error<I: core::ops::Deref<Target = str> + nom::Input>(
-        message: String,
-        original_input: I,
-        lineno: usize,
-        column: usize,
-        nom_error: NomErrorNode<I>,
-    ) -> Box<Self> {
-        let traceback =
-            TracebackEntry::build_error_trace(original_input, lineno, column, &nom_error);
-        Box::new(ParseError {
-            error_info: ErrorInfo::SyntaxError { message },
-            traceback: Some(traceback),
-            source: None,
-        })
-    }
-
-    /// Attach a pre-constructed ParserLineSource to this error
-    ///
-    /// # Arguments
-    /// * `source` - The pre-constructed source information
-    ///
-    /// # Returns
-    /// The error with source information attached
-    pub(crate) fn with_line_source(mut self: Box<Self>, source: ParserLineSource) -> Box<Self> {
-        self.source = Some(source);
-        self
-    }
-
-    /// Get the position (line, column) associated with this error, if any
-    ///
-    /// # Returns
-    /// An Option containing a tuple of (line, column) if position information is available,
-    /// or None if no position information is associated with this error.
-    pub fn position(&self) -> Option<(usize, usize)> {
-        self.traceback
-            .as_ref()
-            .map(|tb| (tb.lineno, tb.column_range.0))
-    }
-
-    /// Get the line number associated with this error, if any
-    ///
-    /// # Returns
-    /// An Option containing the line number if available,
-    /// or None if no line information is associated with this error.
+    /// 1-based starting line number (for convenience / FFI).
+    #[inline]
     pub fn line(&self) -> Option<usize> {
-        self.traceback.as_ref().map(|tb| tb.lineno)
+        Some(self.location.start.line)
     }
 
-    /// Get the error message
-    ///
-    /// Extracts the error message from the underlying ErrorInfo enum.
-    /// The message format depends on the error type:
-    /// - SyntaxError: Returns the original message
-    /// - UnexpectedInput: Returns "Unexpected input: '<remaining>'"
-    /// - UnexpectedEof: Returns "Unexpected end of input, expected <expected>"
-    /// - IoError: Returns the IO error message
-    ///
-    /// # Returns
-    /// A String containing the formatted error message
+    /// 1-based `(line, column)` starting position (for convenience / FFI).
+    #[inline]
+    pub fn position(&self) -> Option<(usize, usize)> {
+        Some((self.location.start.line, self.location.start.column))
+    }
+
+    /// Human-readable single-line summary message (without snippet formatting).
     pub fn message(&self) -> String {
-        match &self.error_info {
-            ErrorInfo::SyntaxError { message, .. } => message.clone(),
-            ErrorInfo::UnexpectedInput { remaining, .. } => {
-                format!("Unexpected input: '{}'", remaining)
+        match &self.kind {
+            ParseErrorKind::EmptyCommand => "empty command line".to_string(),
+            ParseErrorKind::InvalidCommandName => match &self.found {
+                Some(tok) => format!("invalid command name '{}'", tok),
+                None => "expected command name".to_string(),
+            },
+            ParseErrorKind::UnterminatedString => "unterminated string literal".to_string(),
+            ParseErrorKind::InvalidEscape => match &self.found {
+                Some(tok) => format!("invalid escape sequence near '{}'", tok),
+                None => "invalid escape sequence".to_string(),
+            },
+            ParseErrorKind::InvalidNumber(reason) => format!("invalid number literal: {}", reason),
+            ParseErrorKind::UnexpectedToken => {
+                let exp = format_expected(&self.expected);
+                match (&self.found, exp) {
+                    (Some(tok), Some(e)) => format!("expected {}, found '{}'", e, tok),
+                    (Some(tok), None) => format!("unexpected token '{}'", tok),
+                    (None, Some(e)) => format!("expected {}", e),
+                    (None, None) => "unexpected token".to_string(),
+                }
             }
-            ErrorInfo::UnexpectedEof { expected, .. } => {
-                format!("Unexpected end of input, expected {}", expected)
-            }
-            ErrorInfo::IoError { error, .. } => error.to_string(),
+            ParseErrorKind::UnexpectedEof => match format_expected(&self.expected) {
+                Some(e) => format!("unexpected end of input, expected {}", e),
+                None => "unexpected end of input".to_string(),
+            },
+            ParseErrorKind::Io(err) => err.to_string(),
+        }
+    }
+
+    /// Convert this error into a [`Diagnostic`] for rich rendering.
+    pub fn to_diagnostic(&self) -> Diagnostic {
+        let mut diag =
+            Diagnostic::new(self.kind.title(), self.message()).with_location(self.location.clone());
+
+        if let Some(ref snippet) = self.snippet {
+            let inline = format_expected(&self.expected).map(|e| format!("expected {}", e));
+            diag = diag
+                .with_snippet(
+                    snippet.clone(),
+                    self.snippet_base_offset,
+                    self.snippet_start_line,
+                )
+                .with_label(DiagnosticLabel::primary(self.location.span, inline));
+        }
+
+        for ctx in &self.context {
+            diag = diag.with_note(ctx.clone());
+        }
+
+        diag
+    }
+}
+
+fn format_expected(expected: &[String]) -> Option<String> {
+    match expected.len() {
+        0 => None,
+        1 => Some(expected[0].clone()),
+        2 => Some(format!("{} or {}", expected[0], expected[1])),
+        _ => {
+            let init = expected[..expected.len() - 1].join(", ");
+            Some(format!("{}, or {}", init, expected[expected.len() - 1]))
         }
     }
 }
 
-/// Implementation for displaying ParseError in a user-friendly format
-///
-/// This implementation provides a formatted error output that includes:
-/// - The error type and message
-/// - Source file location (filename, line number, column) if available
-/// - The line of code where the error occurred with visual indicators
-/// - A traceback tree showing the parsing context
 impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Display error type and message based on error_info
-        match &self.error_info {
-            ErrorInfo::SyntaxError { message } => {
-                write!(f, "SyntaxError: {}", message)?;
-            }
-            ErrorInfo::UnexpectedInput { remaining, .. } => {
-                write!(f, "UnexpectedInputError: '{}'", remaining)?;
-            }
-            ErrorInfo::UnexpectedEof { expected } => {
-                write!(f, "UnexpectedEofError: '{}'", expected)?;
-            }
-            ErrorInfo::IoError { error } => {
-                write!(f, "IOError: {}", error)?;
-            }
-        }
-
-        // Display file location and line information if available
-        if let Some(source) = &self.source
-            && let Some(traceback) = &self.traceback
-        {
-            let (start, end) = traceback.column_range;
-
-            // Display source location
-            write!(
-                f,
-                "\n  -->   {}:{}:{}",
-                source.filename, traceback.lineno, start
-            )?;
-
-            // Find the specific line content and its relative line number
-            let line_index = LineIndex::new(&source.text);
-            let mut current_line_content = "";
-            let rel_lineno = traceback.lineno.saturating_sub(source.lineno) + 1;
-
-            let mut start_offset = 0;
-            for (i, &newline_offset) in line_index.newlines.iter().enumerate() {
-                if i + 1 == rel_lineno {
-                    current_line_content = &source.text[start_offset..newline_offset];
-                    break;
-                }
-                start_offset = newline_offset + 1;
-            }
-
-            if current_line_content.is_empty() && rel_lineno > line_index.newlines.len() {
-                current_line_content = &source.text[start_offset..];
-            }
-
-            // Display the code line with visual indicators
-            write!(f, "\n    │")?;
-
-            // Display line number and content
-            write!(
-                f,
-                "\n{: ^4}│    {}",
-                traceback.lineno,
-                current_line_content.trim_end()
-            )?;
-
-            // Show arrow pointing to error location
-            // The column range (start, end) is byte-based, but we need character positions for display
-            // Convert byte indices to character indices
-            let mut char_start = 0;
-            let mut char_end = 0;
-
-            for (char_idx, (i, _)) in current_line_content.char_indices().enumerate() {
-                // Adjust start by -1 because start/end are 1-based columns
-                if i >= start.saturating_sub(1) && char_start == 0 {
-                    char_start = char_idx;
-                }
-                if i >= end.saturating_sub(1) {
-                    char_end = char_idx;
-                    break;
-                }
-            }
-
-            // If we didn't find the end, use the total character count
-            if char_end == 0 || char_end < char_start {
-                char_end = (char_start + (end as isize - start as isize).unsigned_abs())
-                    .max(char_start + 1);
-            }
-            // Clamp char_end to line length if it's way out of bounds, but keep at least 1 caret
-            let line_char_count = current_line_content.chars().count();
-            if char_start >= line_char_count {
-                char_start = line_char_count;
-                char_end = line_char_count + 1;
-            } else {
-                char_end = char_end.min(line_char_count);
-            }
-
-            let arrow = " ".repeat(char_start + 4) + &"^".repeat((char_end - char_start).max(1));
-            write!(f, "\n    │{}", arrow)?;
-        }
-
-        writeln!(f)?;
-        // Display the traceback tree
-        if let Some(traceback) = &self.traceback
-            && !traceback.context.is_empty()
-        {
-            traceback.write_tree(f, "    ", false)?;
-        }
-
-        Ok(())
+        write!(f, "{}", self.to_diagnostic())
     }
 }
 
-/// Implementation of the standard Error trait for ParseError
-///
-/// This allows ParseError to be used with the standard error handling mechanisms in Rust.
-impl std::error::Error for ParseError {}
+impl std::error::Error for ParseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match &self.kind {
+            ParseErrorKind::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_error_display() {
-        // Test SyntaxError display
-        let err = ParseError::syntax("test error".to_string());
-        let display = format!("{}", err);
-        assert!(display.contains("SyntaxError: test error"));
-
-        // Test UnexpectedInput display
-        let err = ParseError::unexpected_input("bad".to_string(), 1, 0, "good bad".to_string());
-        let display = format!("{}", err);
-        assert!(display.contains("UnexpectedInputError: 'bad'"));
-
-        // Test UnexpectedEof display
-        let err = ParseError::unexpected_eof("value".to_string(), 1, 0);
-        let display = format!("{}", err);
-        assert!(display.contains("UnexpectedEofError: 'value'"));
-
-        // Test IoError display
-        let io_err = io::Error::new(io::ErrorKind::NotFound, "file not found");
-        let err = ParseError::io(io_err);
-        let display = format!("{}", err);
-        assert!(display.contains("IOError: file not found"));
+    fn test_parse_error_display_and_diagnostic() {
+        let err = ParseError::empty_command("scene.koi", "#\n", 1, 0, Span::new(0, 1));
+        assert_eq!(err.kind.as_str(), "empty_command");
+        assert_eq!(err.message(), "empty command line");
+        assert_eq!(err.position(), Some((1, 1)));
+        let rendered = err.to_string();
+        assert!(rendered.contains("SyntaxError: empty command line"));
+        assert!(rendered.contains("--> scene.koi:1:1"));
+        assert!(rendered.contains("1 │ #"));
     }
 
     #[test]
-    fn test_error_methods() {
-        let err = ParseError::syntax("msg".to_string());
-        assert_eq!(err.message(), "msg");
-        assert!(err.position().is_none());
-        assert!(err.line().is_none());
-
-        let err = ParseError::unexpected_input("bad".to_string(), 10, 5, "prefix bad".to_string());
-        assert!(err.message().contains("Unexpected input"));
-        assert_eq!(err.line(), Some(10));
-        // Column calculation depends on input length and remaining length.
-        // input len 10, remaining "bad" len 3.
-        // column = 10 - 3 + 1 + 5 = 13?
-        // Logic in unexpected_input: column = input.len() - remaining.len() + 1 + column_offset
-        // 10 - 3 + 1 + 5 = 13.
-        assert_eq!(err.position(), Some((10, 13)));
-    }
-
-    #[test]
-    fn test_error_with_source() {
-        // Test the Display output with source information present
-        let mut err = ParseError::syntax_with_context("error".to_string(), 1, 1, "ctx".to_string());
-        err.source = Some(ParserLineSource {
-            filename: "test.koi".to_string(),
-            lineno: 1,
-            text: "line content".to_string(),
-        });
-
-        let display = format!("{}", err);
-        assert!(display.contains("test.koi:1:1"));
-        assert!(display.contains("line content"));
-        assert!(display.contains("^")); // Arrow
-    }
-
-    #[test]
-    fn test_error_with_non_ascii_source() {
-        // Test that arrow positioning works correctly with non-ASCII characters
-        let mut err = ParseError::syntax_with_context("error".to_string(), 1, 5, "ctx".to_string());
-        err.source = Some(ParserLineSource {
-            filename: "test.koi".to_string(),
-            lineno: 1,
-            text: "你好世界test".to_string(), // Chinese characters (3 bytes each) + ASCII
-        });
-
-        let display = format!("{}", err);
-        assert!(display.contains("你好世界test"));
-        // The arrow should be positioned based on character count, not byte count
-        // Column 5 should point to 't' (5th character), not somewhere in the middle of a Chinese character
-        assert!(display.contains("^"));
+    fn test_parse_error_utf8_caret_alignment() {
+        let snippet = "#say \"你好\" bad\n";
+        let bad_off = snippet.find("bad").unwrap();
+        let err = ParseError::unexpected_trailing(
+            "utf8.koi",
+            snippet,
+            2,
+            10,
+            Span::new(10 + bad_off, 10 + bad_off + 3),
+            "bad".into(),
+        );
+        assert_eq!(err.position(), Some((2, 11)));
+        let rendered = err.to_string();
+        assert!(rendered.contains("utf8.koi:2:11"));
+        assert!(rendered.contains("^^^"));
     }
 }
