@@ -149,6 +149,13 @@ impl<T: TextInputSource> Parser<T> {
 
             if trimmed.is_empty() {
                 if self.config.preserve_empty_lines {
+                    let content = if self.config.preserve_indent {
+                        unescape_text_newlines(&line_text)
+                            .trim_end_matches(['\r', '\n'])
+                            .to_string()
+                    } else {
+                        String::new()
+                    };
                     let span = Span::new(base_offset, base_offset + line_no_nl.len());
                     let index = LineIndex::new(&line_text);
                     let location =
@@ -156,7 +163,7 @@ impl<T: TextInputSource> Parser<T> {
                     return Ok(Some(AstCommand {
                         name: Spanned::new("@text".to_string(), span),
                         params: vec![SpannedParameter::Basic(Spanned::new(
-                            Value::String(String::new()),
+                            Value::String(content),
                             span,
                         ))],
                         span,
@@ -496,5 +503,42 @@ mod tests {
         let c3 = parser.next_ast().unwrap().unwrap();
         assert_eq!(c3.name(), "b");
         assert_eq!(c3.location.start.line, 4);
+    }
+
+    #[test]
+    fn test_preserve_empty_lines_with_preserve_indent() {
+        let src = "    \n\t  \r\n\n    hello\n";
+
+        let cfg_with_indent = ParserConfig::default()
+            .with_preserve_empty_lines(true)
+            .with_preserve_indent(true);
+        let mut p1 = Parser::new(StringInputSource::new(src), cfg_with_indent);
+
+        let l1 = p1.next_ast().unwrap().unwrap();
+        assert_eq!(l1.name(), "@text");
+        assert_eq!(l1.to_command().params()[0], Parameter::from("    "));
+        assert_eq!(l1.span, Span::new(0, 4));
+
+        let l2 = p1.next_ast().unwrap().unwrap();
+        assert_eq!(l2.name(), "@text");
+        assert_eq!(l2.to_command().params()[0], Parameter::from("\t  "));
+
+        let l3 = p1.next_ast().unwrap().unwrap();
+        assert_eq!(l3.name(), "@text");
+        assert_eq!(l3.to_command().params()[0], Parameter::from(""));
+
+        let l4 = p1.next_ast().unwrap().unwrap();
+        assert_eq!(l4.name(), "@text");
+        assert_eq!(l4.to_command().params()[0], Parameter::from("    hello"));
+        assert!(p1.next_ast().unwrap().is_none());
+
+        // Without preserve_indent, whitespace-only lines collapse to empty string.
+        let cfg_without_indent = ParserConfig::default()
+            .with_preserve_empty_lines(true)
+            .with_preserve_indent(false);
+        let mut p2 = Parser::new(StringInputSource::new("    \n"), cfg_without_indent);
+        let w1 = p2.next_ast().unwrap().unwrap();
+        assert_eq!(w1.name(), "@text");
+        assert_eq!(w1.to_command().params()[0], Parameter::from(""));
     }
 }
